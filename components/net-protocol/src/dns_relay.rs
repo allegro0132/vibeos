@@ -1,6 +1,6 @@
 //! Stateless-looking DNS forwarding built on the router's own NAT.
 //!
-//! LAN clients are told to use the router as their resolver. A UDP query to
+//! LAN clients are told to use the router as their resolver. A UDP query or TCP connection to
 //! the router's LAN address port 53 is re-addressed to the upstream resolver
 //! *before* NAT, so it travels as an ordinary client flow. The matching reply
 //! is re-sourced from the router's LAN address *after* NAT restored the client
@@ -9,7 +9,10 @@
 //!
 //! The table only remembers which client sockets were redirected and where,
 //! so replies from a resolver the client addressed directly stay untouched.
-//! It is bounded; when full, the oldest redirect is replaced.
+//! UDP entries expire per query. TCP pins its resolver until the connection closes.
+
+use alloc::vec::Vec;
+use crate::nat::{TCP_CLOSED_MS, TCP_ESTABLISHED_MS, TCP_TRANSITORY_MS};
 
 const TTL_MS: u64 = 30_000;
 
@@ -20,22 +23,54 @@ struct Entry {
     upstream: [u8; 4],
     until: u64,
 }
+struct TcpEntry {
+    entry: Entry,
+    router: [u8; 4],
+    initial_seq: u32,
+    closing: bool,
+}
+impl TcpEntry {
+    fn observe(&mut self, flags: u8, now: u64) {
+        self.closing |= flags & 0x05 != 0;
+        let ttl = if self.closing { TCP_CLOSED_MS }
+            else if flags & 0x12 == 0x10 { TCP_ESTABLISHED_MS }
+            else { TCP_TRANSITORY_MS };
+        self.entry.until = now.saturating_add(ttl);
+    }
+}
+
 pub struct Relay<const N: usize> {
     entries: [Option<Entry>; N],
+    tcp: Vec<TcpEntry>,
     pub queries: u64,
     pub replies: u64,
 }
 
-/// UDP header offset when `frame` is an unfragmented IPv4/UDP Ethernet frame.
-fn udp_offset(frame: &[u8]) -> Option<usize> {
-    if frame.len() < 42 || frame[12..14] != [8, 0] || frame[14] >> 4 != 4 || frame[23] != 17 {
-        return None;
-    }
+#[derive(Clone, Copy)]
+struct Transport {
+    offset: usize,
+    tcp: bool,
+}
+
+fn transport(frame: &[u8]) -> Option<Transport> {
+    if frame.len() < 42 || frame[12..14] != [8, 0] || frame[14] >> 4 != 4
+        || u16::from_be_bytes([frame[20], frame[21]]) & 0x3fff != 0 { return None; }
     let ihl = usize::from(frame[14] & 15) * 4;
-    if ihl < 20 || frame.len() < 14 + ihl + 8 || u16::from_be_bytes([frame[20], frame[21]]) & 0x3fff != 0 {
-        return None;
+    let end = 14 + usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+    if ihl < 20 || end > frame.len() { return None; }
+    let offset = 14 + ihl;
+    let segment = frame.get(offset..end)?;
+    match frame[23] {
+        17 if segment.len() >= 8 => {
+            let len = usize::from(u16::from_be_bytes([segment[4], segment[5]]));
+            (len >= 8 && len <= segment.len()).then_some(Transport { offset, tcp: false })
+        }
+        6 if segment.len() >= 20 => {
+            let header = usize::from(segment[12] >> 4) * 4;
+            (header >= 20 && header <= segment.len()).then_some(Transport { offset, tcp: true })
+        }
+        _ => None,
     }
-    Some(14 + ihl)
 }
 /// RFC 1624 incremental update of a ones-complement checksum field.
 fn adjust(field: &mut [u8], old: [u8; 4], new: [u8; 4]) {
@@ -51,69 +86,95 @@ fn adjust(field: &mut [u8], old: [u8; 4], new: [u8; 4]) {
     }
     field.copy_from_slice(&(!(sum as u16)).to_be_bytes());
 }
-fn readdress(frame: &mut [u8], udp: usize, address: usize, new: [u8; 4]) {
+fn readdress(frame: &mut [u8], header: Transport, address: usize, new: [u8; 4]) {
     let old: [u8; 4] = frame[address..address + 4].try_into().unwrap();
     frame[address..address + 4].copy_from_slice(&new);
     adjust(&mut frame[24..26], old, new);
+    let check = header.offset + if header.tcp { 16 } else { 6 };
     // A zero UDP checksum means "not computed" and must stay zero.
-    if frame[udp + 6..udp + 8] != [0, 0] {
-        adjust(&mut frame[udp + 6..udp + 8], old, new);
-        if frame[udp + 6..udp + 8] == [0, 0] {
-            frame[udp + 6..udp + 8].copy_from_slice(&[0xff, 0xff]);
+    if header.tcp || frame[check..check + 2] != [0, 0] {
+        adjust(&mut frame[check..check + 2], old, new);
+        if !header.tcp && frame[check..check + 2] == [0, 0] {
+            frame[check..check + 2].copy_from_slice(&[0xff, 0xff]);
         }
     }
 }
 
 impl<const N: usize> Relay<N> {
     pub const fn new() -> Self {
-        Self { entries: [None; N], queries: 0, replies: 0 }
+        Self { entries: [None; N], tcp: Vec::new(), queries: 0, replies: 0 }
     }
     pub fn clear(&mut self) {
         self.entries = [None; N];
+        self.tcp.clear();
     }
-    /// True for UDP traffic of a resolver port in either direction. Such flows
+    /// True for UDP or TCP traffic of a resolver port in either direction. Such flows
     /// may be redirected here and must stay on the software path.
     pub fn is_dns(frame: &[u8]) -> bool {
-        udp_offset(frame).is_some_and(|udp| frame[udp..udp + 2] == [0, 53] || frame[udp + 2..udp + 4] == [0, 53])
+        transport(frame).is_some_and(|h| frame[h.offset..h.offset + 2] == [0, 53] || frame[h.offset + 2..h.offset + 4] == [0, 53])
     }
     /// LAN ingress, before NAT. Redirects a query addressed to `router` and
     /// returns true; the frame then continues through normal routing.
     pub fn outbound(&mut self, frame: &mut [u8], router: [u8; 4], upstream: [u8; 4], now: u64) -> bool {
-        let Some(udp) = udp_offset(frame) else { return false };
-        if frame[30..34] != router || frame[udp + 2..udp + 4] != [0, 53] {
+        let Some(header) = transport(frame) else { return false };
+        let offset = header.offset;
+        if frame[30..34] != router || frame[offset + 2..offset + 4] != [0, 53] {
             return false;
         }
         let client: [u8; 4] = frame[26..30].try_into().unwrap();
-        let port = u16::from_be_bytes([frame[udp], frame[udp + 1]]);
+        let port = u16::from_be_bytes([frame[offset], frame[offset + 1]]);
         let entry = Entry { client, port, upstream, until: now.saturating_add(TTL_MS) };
-        let slot = self
-            .entries
-            .iter()
-            .position(|e| e.is_some_and(|e| e.client == client && e.port == port))
-            .or_else(|| self.entries.iter().position(|e| e.is_none_or(|e| e.until <= now)))
-            .or_else(|| (0..N).min_by_key(|i| self.entries[*i].unwrap().until));
-        let Some(slot) = slot else { return false };
-        self.entries[slot] = Some(entry);
-        readdress(frame, udp, 30, upstream);
+        let target = if header.tcp {
+            let flags = frame[offset + 13];
+            let syn = flags & 0x17 == 0x02;
+            let seq = u32::from_be_bytes(frame[offset + 4..offset + 8].try_into().unwrap());
+            self.tcp.retain(|c| c.entry.until > now);
+            let connection = if let Some(i) = self.tcp.iter().position(|c|
+                c.entry.client == client && c.entry.port == port && c.router == router) {
+                let c = &mut self.tcp[i];
+                if syn && c.initial_seq != seq {
+                    if !c.closing { return false; }
+                    *c = TcpEntry { entry, router, initial_seq: seq, closing: false };
+                }
+                c
+            } else {
+                if !syn || self.tcp.len() >= N { return false; }
+                self.tcp.push(TcpEntry { entry, router, initial_seq: seq, closing: false });
+                self.tcp.last_mut().unwrap()
+            };
+            connection.observe(flags, now);
+            connection.entry.upstream
+        } else {
+            let slot = self.entries.iter().position(|e| e.is_some_and(|e| e.client == client && e.port == port))
+                .or_else(|| self.entries.iter().position(|e| e.is_none_or(|e| e.until <= now)))
+                .or_else(|| (0..N).min_by_key(|i| self.entries[*i].unwrap().until));
+            let Some(slot) = slot else { return false };
+            self.entries[slot] = Some(entry);
+            upstream
+        };
+        readdress(frame, header, 30, target);
         self.queries += 1;
         true
     }
     /// LAN egress, after NAT restored the client destination. Re-sources a
     /// reply to a redirected query from `router`; other frames are untouched.
     pub fn inbound(&mut self, frame: &mut [u8], router: [u8; 4], now: u64) -> bool {
-        let Some(udp) = udp_offset(frame) else { return false };
-        if frame[udp..udp + 2] != [0, 53] {
+        let Some(header) = transport(frame) else { return false };
+        let offset = header.offset;
+        if frame[offset..offset + 2] != [0, 53] {
             return false;
         }
         let client: [u8; 4] = frame[30..34].try_into().unwrap();
-        let port = u16::from_be_bytes([frame[udp + 2], frame[udp + 3]]);
+        let port = u16::from_be_bytes([frame[offset + 2], frame[offset + 3]]);
         let source: [u8; 4] = frame[26..30].try_into().unwrap();
-        if !self.entries.iter().flatten().any(|e| {
-            e.client == client && e.port == port && e.upstream == source && e.until > now
-        }) {
+        let matches = |e: &Entry| e.client == client && e.port == port && e.upstream == source && e.until > now;
+        if header.tcp {
+            let Some(c) = self.tcp.iter_mut().find(|c| c.router == router && matches(&c.entry)) else { return false };
+            c.observe(frame[offset + 13], now);
+        } else if !self.entries.iter().flatten().any(matches) {
             return false;
         }
-        readdress(frame, udp, 26, router);
+        readdress(frame, header, 26, router);
         self.replies += 1;
         true
     }
@@ -183,6 +244,82 @@ mod tests {
             assert!(valid(&reply));
             assert_eq!((relay.queries, relay.replies), (1, 1));
         }
+    }
+
+    fn tcp(source: [u8; 4], dest: [u8; 4], ports: (u16, u16), flags: u8, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let mut f = udp(source, dest, ports.0, ports.1, &[], false);
+        f.resize(54, 0);
+        f.extend_from_slice(payload);
+        f[16..18].copy_from_slice(&((40 + payload.len()) as u16).to_be_bytes());
+        f[23] = 6;
+        f[24..26].fill(0);
+        f[38..42].copy_from_slice(&seq.to_be_bytes());
+        f[46] = 0x50;
+        f[47] = flags;
+        let ip = checksum(&[&f[14..34]]);
+        f[24..26].copy_from_slice(&ip.to_be_bytes());
+        let sum = tcp_checksum(&f);
+        f[50..52].copy_from_slice(&sum.to_be_bytes());
+        f
+    }
+    fn tcp_checksum(f: &[u8]) -> u16 {
+        let len = ((f.len() - 34) as u16).to_be_bytes();
+        checksum(&[&f[26..34], &[0, 6], &len, &f[34..]])
+    }
+
+    #[test]
+    fn truncated_udp_can_retry_over_tcp_and_reuse_the_connection() {
+        let mut relay = Relay::<1>::new();
+        let ports = (40000, 53);
+        let reverse = (53, 40000);
+        let other = [203, 0, 113, 54];
+        let mut query = udp(CLIENT, ROUTER, ports.0, ports.1, b"query", true);
+        assert!(relay.outbound(&mut query, ROUTER, other, 0));
+        let mut truncated = udp(other, CLIENT, reverse.0, reverse.1, &[0, 1, 0x82, 0], true);
+        assert!(relay.inbound(&mut truncated, ROUTER, 1));
+        let mut syn = tcp(CLIENT, ROUTER, ports, 2, 10, &[]);
+        assert!(Relay::<1>::is_dns(&syn) && relay.outbound(&mut syn, ROUTER, UPSTREAM, 2));
+        let mut syn_ack = tcp(UPSTREAM, CLIENT, reverse, 0x12, 30, &[]);
+        assert!(relay.inbound(&mut syn_ack, ROUTER, 3));
+        assert_eq!(&syn_ack[26..30], &ROUTER);
+        let mut ack = tcp(CLIENT, ROUTER, ports, 0x10, 11, &[]);
+        assert!(relay.outbound(&mut ack, ROUTER, other, 4));
+        // DNS-over-TCP length prefixes and pipelined requests remain byte-exact,
+        // even if the configured resolver changes while this connection is idle.
+        let requests = [0, 2, 0xab, 0xcd, 0, 1, 0xef];
+        let mut data = tcp(CLIENT, ROUTER, ports, 0x18, 11, &requests);
+        assert!(relay.outbound(&mut data, ROUTER, other, 120_000));
+        assert_eq!(&data[30..34], &UPSTREAM);
+        assert_eq!(&data[54..], &requests);
+        let mut answer = vec![0x5a; 1203];
+        answer[..2].copy_from_slice(&1201u16.to_be_bytes());
+        let mut reply = tcp(UPSTREAM, CLIENT, reverse, 0x18, 31, &answer);
+        assert!(Relay::<1>::is_dns(&reply) && relay.inbound(&mut reply, ROUTER, 120_001));
+        assert_eq!(&reply[26..30], &ROUTER);
+        assert_eq!(&reply[54..], &answer);
+        for packet in [&syn, &syn_ack, &ack, &data, &reply] {
+            assert_eq!(checksum(&[&packet[14..34]]), 0);
+            assert_eq!(tcp_checksum(packet), 0);
+        }
+        assert!(!relay.inbound(&mut tcp(other, CLIENT, reverse, 0x10, 31, &[]), ROUTER, 120_002));
+    }
+
+    #[test]
+    fn tcp_only_admits_syn_preserves_live_slots_and_expires_closed_connections() {
+        let mut relay = Relay::<1>::new();
+        let request = |port, flags, seq| tcp(CLIENT, ROUTER, (port, 53), flags, seq, &[]);
+        assert!(!relay.outbound(&mut request(40000, 0x10, 1), ROUTER, UPSTREAM, 0));
+        for port in [40000, 40000] {
+            assert!(relay.outbound(&mut request(port, 2, 200), ROUTER, UPSTREAM, 2));
+        }
+        assert!(!relay.outbound(&mut request(40001, 2, 300), ROUTER, UPSTREAM, 3));
+        assert!(!relay.inbound(&mut tcp(UPSTREAM, CLIENT, (53, 40001), 0x12, 1, &[]), ROUTER, 4));
+        assert!(relay.inbound(&mut tcp(UPSTREAM, CLIENT, (53, 40000), 0x11, 1, &[]), ROUTER, 5));
+        assert!(relay.outbound(&mut request(40000, 0x10, 201), ROUTER, UPSTREAM, 6));
+        assert!(!relay.inbound(&mut tcp(UPSTREAM, CLIENT, (53, 40000), 0x10, 2, &[]), ROUTER, 6 + TCP_CLOSED_MS));
+        assert!(relay.outbound(&mut request(40001, 2, 300), ROUTER, UPSTREAM, 6 + TCP_CLOSED_MS));
+        relay.clear();
+        assert!(!relay.inbound(&mut tcp(UPSTREAM, CLIENT, (53, 40001), 0x12, 1, &[]), ROUTER, 7 + TCP_CLOSED_MS));
     }
 
     #[test]

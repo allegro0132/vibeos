@@ -27,9 +27,9 @@ const PORT_BASE: u16 = 49152;
 const PROBES: usize = 8;
 const UDP_MS: u64 = 120_000;
 const ECHO_MS: u64 = 60_000;
-const TCP_TRANSITORY_MS: u64 = 240_000;
-const TCP_ESTABLISHED_MS: u64 = 7_440_000;
-const TCP_CLOSED_MS: u64 = 60_000;
+pub(crate) const TCP_TRANSITORY_MS: u64 = 240_000;
+pub(crate) const TCP_ESTABLISHED_MS: u64 = 7_440_000;
+pub(crate) const TCP_CLOSED_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {

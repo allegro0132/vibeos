@@ -56,6 +56,15 @@ impl Guard {
             self.mask[slot] = 0;
         }
     }
+    // Admit one power-of-two range in the IPv4 total-length extractor.
+    // Values above this conservative bound go through software PMTU handling.
+    pub fn max_ipv4_length(&mut self, mtu: u16) {
+        self.bytes(4, &[0, 0]);
+        let ignored = (1u16 << (mtu + 1).ilog2()) - 1;
+        for (i, byte) in ignored.to_be_bytes().into_iter().enumerate() {
+            self.mask[20 + ((4 + i) ^ 1)] = byte;
+        }
+    }
     pub fn ignore_psh(&mut self, flags_word: usize) {
         self.mask[20 + ((flags_word + 1) ^ 1)] |= 8;
     }
@@ -90,6 +99,79 @@ impl Guard {
         command(35, row)
     }
 }
+// IPv6 mode 7 spans all eight slices of one row. Preserve the L2 tuple
+// and match the entire IP pair before permitting a host-route lookup.
+pub struct V6Guard {
+    key: [u8; 72],
+    mask: [u8; 72],
+}
+impl V6Guard {
+    fn any() -> Self {
+        Self {
+            key: [0; 72],
+            mask: [255; 72],
+        }
+    }
+    fn field(&mut self, bit: usize, width: usize, value: u128) {
+        for i in 0..width {
+            let n = bit + i;
+            self.mask[n / 8] &= !(1 << (n % 8));
+            self.key[n / 8] |= (((value >> i) & 1) as u8) << (n % 8);
+        }
+    }
+    pub fn ethernet(port: u8, src: [u8; 6], dst: [u8; 6]) -> Self {
+        let mut g = Self::any();
+        for (at, mac) in [(31, src), (79, dst)] {
+            g.field(
+                at,
+                48,
+                mac.into_iter().fold(0, |v, b| (v << 8) | u128::from(b)),
+            );
+        }
+        g.field(127, 5, u128::from(port));
+        g.field(448, 16, 0x86dd);
+        g
+    }
+    pub fn route(&mut self, src: [u8; 16], dst: [u8; 16], next: u8, hop: u8, length: (u16, u32)) {
+        self.field(137, 128, u128::from_be_bytes(src));
+        self.field(265, 128, u128::from_be_bytes(dst));
+        self.field(
+            480 + length.1 as usize,
+            16 - length.1 as usize,
+            u128::from(length.0 >> length.1),
+        );
+        self.field(512, 16, (u128::from(next) << 8) | u128::from(hop));
+    }
+    pub fn ports(&mut self, sport: u16, dport: u16) {
+        self.field(393, 16, u128::from(sport));
+        self.field(409, 16, u128::from(dport));
+    }
+    pub fn tcp_data(&mut self) {
+        // Third auxiliary word after EtherType: TCP offset/flags at byte 66.
+        self.field(496, 3, 0);
+        self.field(500, 12, 0x501);
+    }
+    pub fn install(&self, row: usize) -> Result<(), &'static str> {
+        write_row(27, row, &self.key, &self.mask)?;
+        write(0x190040, 13);
+        command(35, row)
+    }
+}
+pub fn write_row(first: usize, row: usize, key: &[u8], mask: &[u8]) -> Result<(), &'static str> {
+    for (i, (key, mask)) in key.chunks_exact(9).zip(mask.chunks_exact(9)).enumerate() {
+        for (address, data) in [(row * 2, key), (row * 2 + 1, mask)] {
+            write(0x190040, u32::from_le_bytes(data[..4].try_into().unwrap()));
+            write(0x190044, u32::from_le_bytes(data[4..8].try_into().unwrap()));
+            write(0x190048, u32::from(data[8]));
+            command(first + i, address)?;
+        }
+    }
+    Ok(())
+}
+pub fn mode(bank: usize, row: usize, mode: u32) -> Result<(), &'static str> {
+    write(0x190040, mode);
+    command(bank, row)
+}
 fn command(bank: usize, address: usize) -> Result<(), &'static str> {
     write(0x19003c, (1 << 24) | ((bank as u32) << 16) | address as u32);
     wait(0x19003c, 1 << 31)
@@ -97,7 +179,48 @@ fn command(bank: usize, address: usize) -> Result<(), &'static str> {
 pub fn reset() -> Result<(), &'static str> {
     write(0x190004, 8);
     wait(0x190004, 8)?;
-    update(0x2c000, 1 << 25, 1 << 16);
+    update(0x2c000, 3 << 25, 1 << 16);
+    Ok(())
+}
+/// Mode 7 supplies the parsed IPv4 source address, freeing a wire extractor
+/// for IPv6 TCP flags. A miss in either family always goes to the CPU.
+pub fn native(lan: u8, prefixes: [[u8; 3]; 2]) -> Result<(), &'static str> {
+    reset()?;
+    update(0x190008, 7 << 9, 3 << 9);
+    extractors([12, 14, 18, 66, 20, 22, 46, 16]);
+    let mut trap = V6Guard::any();
+    trap.key[0] = 2;
+    // Both IP families select the same mode-7 TCAM table ID.
+    trap.install(15)?;
+    let mut ttl = V6Guard::any();
+    ttl.key[0] = 2;
+    ttl.field(448, 16, 0x0800);
+    ttl.field(537, 7, 0); // TTL zero or one
+    ttl.install(0)?;
+    for (side, port) in [lan, 4].into_iter().enumerate() {
+        for (i, proto) in [17u8, 6].into_iter().enumerate() {
+            let mut rule = V6Guard::any();
+            rule.field(127, 5, port.into());
+            let [a, b, c] = prefixes[side];
+            rule.field(145, 24, u32::from_be_bytes([0, a, b, c]).into());
+            rule.field(448, 16, 0x0800);
+            rule.field(472, 8, 0x45);
+            rule.field(512, 14, 0); // unfragmented, DF may be set
+            rule.field(527, 1, 0);
+            rule.field(528, 8, proto.into());
+            if proto == 6 {
+                rule.field(544, 3, 0);
+                rule.field(548, 12, 0x501);
+            }
+            rule.install(1 + 2 * side + i)?;
+        }
+    }
+    update(
+        0x2c000,
+        (0x3f << 19) | (3 << 25) | (1 << 16),
+        (7 << 19) | (7 << 22) | (3 << 25),
+    );
+    write(0x2c004, (1 << 4) | (1 << lan));
     Ok(())
 }
 pub fn start(ppp: bool) -> Result<(), &'static str> {
@@ -110,6 +233,23 @@ pub fn start(ppp: bool) -> Result<(), &'static str> {
     } else {
         [12, 14, 16, 28, 20, 22, 46, 26]
     };
+    extractors(offsets);
+    let mut trap = Guard {
+        key: [0; 36],
+        mask: ANY,
+    };
+    trap.key[0] = 2;
+    trap.install(31)?;
+    update(
+        0x2c000,
+        (0x3f << 19) | (3 << 25) | (1 << 16),
+        (4 << 19) | (1 << 25),
+    );
+    write(0x2c004, (1 << 4) | (1 << 5));
+    Ok(())
+}
+
+fn extractors(offsets: [u32; 8]) {
     for (i, words) in offsets.chunks(3).enumerate() {
         let mut reg = if i == 0 { 1 << 31 } else { 0 };
         for (n, offset) in words.iter().enumerate() {
@@ -117,13 +257,4 @@ pub fn start(ppp: bool) -> Result<(), &'static str> {
         }
         write(0x80044 + 4 * i, reg);
     }
-    let mut trap = Guard {
-        key: [0; 36],
-        mask: ANY,
-    };
-    trap.key[0] = 2;
-    trap.install(31)?;
-    update(0x2c000, (7 << 19) | (1 << 16), (4 << 19) | (1 << 25));
-    write(0x2c004, (1 << 4) | (1 << 5));
-    Ok(())
 }

@@ -209,6 +209,12 @@ impl Ethernet {
             return Err("DMA reset timeout");
         }
         let _ = Console.write_str("programming ingress table\r\n");
+        // The switch SRAM is retained across U-Boot and may contain undefined
+        // classifiers at cold boot. Initialize it before enabling the DMA MACs.
+        write(SE + 0x180004, 0x1f_ffff);
+        if !wait_clear(SE + 0x180004, 0x1f_ffff) { return Err("switch SRAM initialization"); }
+        write(SE + 0x190004, 0x1f);
+        if !wait_clear(SE + 0x190004, 0x1f) { return Err("switch TCAM initialization"); }
         // Direct ingress table entries upload each physical port to the CPU.
         update(SE + 0x180008, 1 << 19, 1 << 8);
         write(SE + 0x180040, 0xa0000);

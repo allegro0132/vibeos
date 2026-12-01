@@ -1,0 +1,201 @@
+//! IPv6 uses both internal NAPT banks at the same row. The router-address
+//! entry holds the inside IPv6 address unchanged for routed connections.
+use super::{hash_key, read, table, wait, write, NAT};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Flow {
+    pub inside: [u8; 16],
+    pub remote: [u8; 16],
+    pub sport: u16,
+    pub dport: u16,
+    pub udp: bool,
+}
+
+fn words(address: [u8; 16]) -> [u32; 4] {
+    let value = u128::from_be_bytes(address);
+    core::array::from_fn(|i| (value >> (32 * i)) as u32)
+}
+impl Flow {
+    fn endpoints(self, reverse: bool) -> ([u8; 16], u16, [u8; 16], u16) {
+        if reverse {
+            (self.remote, self.dport, self.inside, self.sport)
+        } else {
+            (self.inside, self.sport, self.remote, self.dport)
+        }
+    }
+    fn hash(self, reverse: bool) -> u16 {
+        let (src, sp, dst, dp) = self.endpoints(reverse);
+        let mut key = [0u8; 37];
+        key[0] = self.udp as u8;
+        key[1..3].copy_from_slice(&sp.to_be_bytes());
+        key[3..19].copy_from_slice(&src);
+        key[19..21].copy_from_slice(&dp.to_be_bytes());
+        key[21..].copy_from_slice(&dst);
+        hash_key(key)
+    }
+    fn lookup(self, reverse: bool) -> Result<Option<u32>, &'static str> {
+        let (src, sp, dst, dp) = self.endpoints(reverse);
+        let mut key = [0u32; 11];
+        key[..4].copy_from_slice(&words(dst));
+        key[4..8].copy_from_slice(&words(src));
+        key[8] = u32::from(sp) << 16 | u32::from(dp);
+        key[10] = (1 << 4) | (u32::from(reverse) << 3) | u32::from(self.udp);
+        for (i, word) in key.into_iter().enumerate() {
+            write(NAT + 0x400 + 4 * i, word);
+        }
+        write(NAT + 0x38, 1);
+        wait(NAT + 0x38, 1)?;
+        Ok((read(NAT + 0x81c) & (1 << 16) != 0).then(|| (read(NAT + 0x818) >> 5) & 0xffff))
+    }
+    fn entry(self, router: u16, lan_port: u8, lan_mac: u16, wan_mac: u16) -> [u32; 14] {
+        let mut data = [0u32; 14];
+        data[..4].copy_from_slice(&words(self.remote));
+        let inside = words(self.inside);
+        data[4] = u32::from(self.dport);
+        for (i, word) in inside.into_iter().enumerate() {
+            data[4 + i] |= word << 16;
+            data[5 + i] = word >> 16;
+        }
+        data[8] |= u32::from(self.sport) << 16;
+        data[9] = u32::from(router)
+            | u32::from(self.sport) << 4
+            | u32::from(self.udp) << 20
+            | 1 << 21
+            | 1 << 22;
+        data[10] = u32::from(lan_mac) << 2 | u32::from(wan_mac) << 13;
+        data[11] = 4 << 15 | u32::from(lan_port) << 20 | 1 << 25;
+        data
+    }
+}
+
+pub(super) fn probe() -> Result<(), &'static str> {
+    let flow = Flow {
+        inside: 0x20010db801000000000000001234abcd_u128.to_be_bytes(),
+        remote: 0x20010db80200000000000000abcd1234_u128.to_be_bytes(),
+        sport: 22001,
+        dport: 33001,
+        udp: true,
+    };
+    const ROW: u16 = super::IPV6_ROW;
+    table(9, 8, &words(flow.inside))?;
+    table(6, ROW, &flow.entry(8, 5, 0, 0))?;
+    table(2, flow.hash(false), &[u32::from(ROW)])?;
+    table(0, flow.hash(true), &[u32::from(ROW)])?;
+    for reverse in [false, true] {
+        if flow.lookup(reverse)? != Some(2 * u32::from(ROW)) {
+            return Err("IPv6 NAPT lookup");
+        }
+        let other = Flow {
+            sport: flow.sport + 1,
+            ..flow
+        };
+        if other.lookup(reverse)?.is_some() {
+            return Err("IPv6 tuple alias");
+        }
+    }
+    Ok(())
+}
+
+impl super::Engine {
+    pub fn free_ipv6_slot(&self) -> Option<usize> {
+        if !self.v6_ready {
+            return None;
+        }
+        (0..super::IPV6_SLOTS).find(|&i| {
+            self.v6_pair[i].is_none()
+                && !self
+                    .entries
+                    .get(super::METER_COUNT - 1 - i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|b| b.metered)
+        })
+    }
+    pub fn install_ipv6(
+        &mut self,
+        index: usize,
+        inside: [u8; 16],
+        remote: [u8; 16],
+        ports: [u16; 2],
+        udp: bool,
+        neighbors: [[u8; 6]; 2],
+    ) -> Result<bool, &'static str> {
+        if self.free_ipv6_slot() != Some(index) {
+            return Ok(false);
+        }
+        let flow = Flow {
+            inside,
+            remote,
+            sport: ports[0],
+            dport: ports[1],
+            udp,
+        };
+        if table(2, flow.hash(false), &[])? != 0 || table(0, flow.hash(true), &[])? != 0 {
+            return Ok(false);
+        }
+        let lan = self.station(neighbors[0], self.lan_port)?;
+        let wan = self.station(neighbors[1], 4)?;
+        Self::ports(self.lan_port, false)?;
+        let router = 8 + index as u16;
+        let row = super::IPV6_ROW - index as u16;
+        let meter = super::METER_COUNT - 1 - index;
+        table(9, router, &words(inside))?;
+        for (i, word) in words(inside).into_iter().enumerate() {
+            write(0x30 + index * 16 + 4 * i, word);
+        }
+        let shift = 16 * (index % 2);
+        super::update(0xb0 + 4 * (index / 2), 0x1ff << shift, 1 << (8 + shift)); // exact inside /128
+        let mut data = flow.entry(router, self.lan_port, lan, wan);
+        // Paired IPv6 rows acquire free counters from the high end.
+        data[10] |= 1 << 28 | ((meter as u32 & 7) << 29);
+        data[11] |= meter as u32 >> 3;
+        super::Meter::default().collect(meter);
+        table(6, row, &data)?;
+        table(2, flow.hash(false), &[u32::from(row)])?;
+        table(0, flow.hash(true), &[u32::from(row)])?;
+        for reverse in [false, true] {
+            if flow.lookup(reverse)? != Some(2 * u32::from(row)) {
+                return Err("IPv6 routed tuple lookup");
+            }
+            let i = usize::from(reverse);
+            let (src, sp, dst, dp) = flow.endpoints(reverse);
+            let mut rule = crate::acl::V6Guard::ethernet(
+                [self.lan_port, 4][i],
+                neighbors[i],
+                self.router_macs[i],
+            );
+            // Match bare UDP, a non-expiring hop limit and payload <= 1023.
+            // The ordinary stack handles extension headers, other hop limits and PMTU.
+            rule.route(src, dst, if udp { 17 } else { 6 }, 64, (0, 10));
+            if !udp {
+                rule.tcp_data();
+            }
+            rule.ports(sp, dp);
+            rule.install(6 + 2 * index + i)?;
+        }
+        self.v6_meter[index] = super::Meter::default();
+        self.v6_pair[index] = Some(flow);
+        Self::ports(self.lan_port, true)?;
+        Ok(true)
+    }
+    pub fn withdraw_ipv6(&mut self, index: usize) -> Result<(), &'static str> {
+        Self::ports(self.lan_port, false)?;
+        self.remove_ipv6(index)?;
+        if self.entries.iter().any(Option::is_some) || self.v6_pair.iter().any(Option::is_some) {
+            Self::ports(self.lan_port, true)?;
+        }
+        Ok(())
+    }
+    pub(super) fn remove_ipv6(&mut self, index: usize) -> Result<(), &'static str> {
+        let Some(flow) = self.v6_pair[index].take() else {
+            return Ok(());
+        };
+        for row in [6 + 2 * index, 7 + 2 * index] {
+            crate::acl::mode(35, row, 0)?;
+        }
+        table(6, super::IPV6_ROW - index as u16, &[0; 14])?;
+        table(2, flow.hash(false), &[0])?;
+        table(0, flow.hash(true), &[0])?;
+        super::update(0xb0 + 4 * (index / 2), 0x1ff << (16 * (index % 2)), 0);
+        Ok(())
+    }
+}

@@ -1,5 +1,8 @@
 //! SF21H8898 DPNS internal NAPT RAM, hash RAM and five-tuple lookup port.
+extern crate alloc;
+use alloc::vec::Vec;
 use core::{arch::asm, ptr};
+mod ipv6;
 const BASE: usize = 0x11000000;
 const NAT: usize = 0x188000;
 pub(crate) fn read(reg: usize) -> u32 {
@@ -52,7 +55,7 @@ impl Flow {
             (self.inside, self.sport, self.remote, self.dport)
         }
     }
-    fn hash(self, reverse: bool) -> u16 {
+    fn hash_input(self, reverse: bool) -> [u8; 37] {
         let (src, sp, dst, dp) = self.key(reverse);
         let mut key = [0u8; 37];
         key[0] = self.udp as u8;
@@ -60,18 +63,10 @@ impl Flow {
         key[15..19].copy_from_slice(&src.to_be_bytes());
         key[19..21].copy_from_slice(&dp.to_be_bytes());
         key[33..37].copy_from_slice(&dst.to_be_bytes());
-        let mut crc = 0u16;
-        for byte in key {
-            crc ^= (byte as u16) << 8;
-            for _ in 0..8 {
-                crc = if crc & 0x8000 != 0 {
-                    (crc << 1) ^ 0x1021
-                } else {
-                    crc << 1
-                }
-            }
-        }
-        crc & 0xfff
+        key
+    }
+    fn hash(self, reverse: bool) -> u16 {
+        hash_key(self.hash_input(reverse))
     }
     fn entry(self, inside_port: u8) -> [u32; 6] {
         [
@@ -107,11 +102,62 @@ impl Flow {
     }
 }
 
+fn hash_key(key: [u8; 37]) -> u16 {
+    crc16(key, 0x1021) & 0xfff
+}
+fn crc16(key: [u8; 37], polynomial: u16) -> u16 {
+    let mut crc = 0u16;
+    for byte in key {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ polynomial
+            } else {
+                crc << 1
+            }
+        }
+    }
+    crc
+}
+
+#[derive(Clone, Copy)]
+struct HashPosition {
+    bank: u32,
+    index: u16,
+}
+impl HashPosition {
+    fn free(flow: Flow, reverse: bool) -> Result<Option<Self>, &'static str> {
+        let key = flow.hash_input(reverse);
+        // Hardware subtable sizes and CRC selectors in SE_NAT_CONFIG0/1.
+        let banks = [
+            (0, 0x0000, 0xfff, 0x1021),
+            (0, 0x1000, 0x7ff, 0x8005),
+            (0, 0x1800, 0x7ff, 0xa097),
+            (1, 0x0000, 0x3ff, 0x8bb7),
+            (1, 0x0400, 0x3ff, 0xc867),
+            (1, 0x0800, 0x3ff, 0x3d65),
+            (1, 0x0c00, 0x1ff, 0x0589),
+            (1, 0x0e00, 0x1ff, 0x509d),
+        ];
+        for (offset, base, mask, polynomial) in banks {
+            let bank = if reverse { 0 } else { 2 } + offset;
+            let index = base | (crc16(key, polynomial) & mask);
+            if table(bank, index, &[])? == 0 {
+                return Ok(Some(Self { bank, index }));
+            }
+        }
+        Ok(None)
+    }
+    fn set(self, row: u16) -> Result<(), &'static str> {
+        table(self.bank, self.index, &[u32::from(row)]).map(|_| ())
+    }
+}
+
 // Exercise both lookup directions while traffic is still trapped to the CPU.
 // Slot zero has special empty-hash semantics on this part. Use slot one.
 pub fn probe() -> Result<(), &'static str> {
-    update(NAT + 4, 7, 1 | 1 << 6 | 1 << 16 | 1 << 24);
-    update(NAT + 8, 0x07ff_ffff, 0x01000000 | 0xfac688);
+    update(NAT + 4, 7, 1 | 1 << 6 | 0xffff_0000);
+    update(NAT + 8, 0x87ff_ffff, 0x01000000 | 0xfac688);
     write(NAT + 0x24, 0x7ff);
     wait(NAT + 0x24, 0x7ff)?;
     let f = Flow {
@@ -143,7 +189,7 @@ pub fn probe() -> Result<(), &'static str> {
         {
             return Err("five-tuple alias");
         }
-        Ok(())
+        ipv6::probe()
     })();
     write(NAT + 0x24, 0x7ff);
     wait(NAT + 0x24, 0x7ff)?;
@@ -205,14 +251,54 @@ fn mac_entry(index: u16, mac: [u8; 6], port: u8, term: bool) -> Result<(), &'sta
     Ok(())
 }
 
-const COUNT: usize = 32;
+// Bank 0 has 4096 physical rows. Hash payload zero denotes an empty bucket.
+pub const IPV6_ROW: u16 = 4095;
+pub const IPV6_SLOTS: usize = 4;
+pub const CAPACITY: usize = 2 * (IPV6_ROW as usize - IPV6_SLOTS);
+
+fn ipv4_location(slot: usize) -> (u32, u16, usize) {
+    let row = (slot / 2 + 1) as u16;
+    (4 + (slot % 2) as u32, row, 2 * usize::from(row) + slot % 2)
+}
+const METER_COUNT: usize = 512;
+
+#[derive(Clone, Copy, Default)]
+pub struct Meter {
+    pub packets: [u64; 2],
+    pub bytes: [u64; 2],
+}
+impl Meter {
+    fn collect(&mut self, slot: usize) {
+        for direction in 0..2 {
+            // Reading the packet counter latches its byte count and clears the row.
+            let packets = read(0x381000 + 4 * (2 * slot + direction));
+            if packets == 0 {
+                continue;
+            }
+            let low = read(0x38301c);
+            let high = read(0x383020);
+            self.packets[direction] += u64::from(packets);
+            self.bytes[direction] += (u64::from(high) << 32) | u64::from(low);
+        }
+    }
+}
 struct Binding {
+    metered: bool,
+    meter: Meter,
+    hashes: [HashPosition; 2],
     flow: Flow,
     expires: u64,
     inside_port: u8,
 }
 pub struct Engine {
-    entries: [Option<Binding>; COUNT],
+    entries: Vec<Option<Binding>>,
+    next_sample: u64,
+    next_binding_expiry: u64,
+    pub lan_port: u8,
+    v6_ready: bool,
+    pub v6_meter: [Meter; IPV6_SLOTS],
+    v6_pair: [Option<ipv6::Flow>; IPV6_SLOTS],
+    router_macs: [[u8; 6]; 2],
     routes: [Option<(u32, u64)>; 32],
     stations: [Option<([u8; 6], u8)>; 64],
     lengths: [Option<(u16, bool)>; 7],
@@ -230,7 +316,32 @@ impl Engine {
         session: Option<u16>,
         ethernet_prefixes: [[u8; 3]; 2],
     ) -> Result<Self, &'static str> {
-        Self::ports(false)?;
+        Self::start_on(
+            lan,
+            wan,
+            inside,
+            outside,
+            session,
+            ethernet_prefixes,
+            5,
+            1500,
+        )
+    }
+    pub fn start_on(
+        lan: [u8; 6],
+        wan: [u8; 6],
+        inside: u32,
+        outside: u32,
+        session: Option<u16>,
+        ethernet_prefixes: [[u8; 3]; 2],
+        lan_port: u8,
+        mtu: u16,
+    ) -> Result<Self, &'static str> {
+        if lan_port > 5 || lan_port == 4 || session.is_some() && lan_port != 5 {
+            return Err("unsupported DPNS port pair");
+        }
+        Self::ports(lan_port, false)?;
+        write(0x383024, (1 << 8) | (1 << 4) | 1);
         crate::acl::reset()?;
         write(0x190004, 2);
         wait(0x190004, 2)?;
@@ -250,14 +361,18 @@ impl Engine {
             (1 << 31) | (7 << 24) | (3 << 15) | (1 << 8),
         );
         se_table(14, 1, &[0x0fff_ffff])?;
-        se_table(13, 0, &[0x00fffff1, 0x70 << 19, 0])?;
-        for port in [4, 5, 6] {
+        let members = (1u32 << lan_port) | (1 << 4) | (1 << 6);
+        se_table(13, 0, &[0x00fffff1, members << 19, 0])?;
+        // The isolation RAM has 64 keys, including packet-family metadata.
+        // Both bitmap fields must include the native pair and the CPU port.
+        let isolation = u64::from(members) | (u64::from(members) << 27);
+        for index in 0..64 {
+            se_table(17, index, &[isolation as u32, (isolation >> 32) as u32])?;
+        }
+        for port in [4u16, u16::from(lan_port), 6] {
             se_table(10, port, &[0x8100])?;
             se_table(11, port, &[0x81008100])?;
             se_table(12, port, &[0x17, 0, u32::from(port)])?;
-            let ports: u64 = 0x70;
-            let isolation = ports | (ports << 27);
-            se_table(17, port, &[isolation as u32, (isolation >> 32) as u32])?;
             let base = usize::from(port) * 0x2000;
             for queue in 0..8 {
                 write(base + 0x100000 + queue * 32, 0x11f00);
@@ -300,14 +415,16 @@ impl Engine {
             se_table(16, 1, &[0x21, 0x11000000 | u32::from(id)])?;
         }
         if session.is_none() {
-            Self::ethernet_guards(true, ethernet_prefixes)?;
+            Self::guard_pair(true, ethernet_prefixes, lan_port, mtu)?;
         }
+        update(NAT + 0x18, 0xf << 8, 1 << 8); // separate DNAT and SNAT counters
         table(8, 0, &[outside])?;
+        table(9, 0, &[outside])?;
         write(8, inside);
         update(0x28, 255, 0x48);
         update(
             0xbc,
-            (7 << 24) | (7 << 19),
+            (1 << 29) | (7 << 24) | (7 << 19),
             (1 << 24) | (1 << 19) | (1 << 18),
         );
         update(0x1800c0, 0x3ffff, (1 << 17) | 4);
@@ -316,7 +433,14 @@ impl Engine {
         update(0x1c00c, 0, (1 << 25) | (1 << 26));
         write(0x28000, 0x17666);
         Ok(Self {
-            entries: core::array::from_fn(|_| None),
+            entries: Vec::new(),
+            next_sample: 0,
+            next_binding_expiry: u64::MAX,
+            lan_port,
+            v6_meter: [Meter::default(); IPV6_SLOTS],
+            v6_ready: session.is_none() && mtu == 1500,
+            v6_pair: [None; IPV6_SLOTS],
+            router_macs: [lan, wan],
             routes: [None; 32],
             stations: [None; 64],
             lengths: [None; 7],
@@ -326,8 +450,8 @@ impl Engine {
             visits: 0,
         })
     }
-    fn ports(fast: bool) -> Result<(), &'static str> {
-        for p in [4, 5] {
+    fn ports(lan_port: u8, fast: bool) -> Result<(), &'static str> {
+        for p in [4, u16::from(lan_port)] {
             se_table(
                 1,
                 p,
@@ -341,7 +465,10 @@ impl Engine {
         Ok(())
     }
     pub fn clear(&mut self) -> Result<(), &'static str> {
-        Self::ports(false)?;
+        Self::ports(self.lan_port, false)?;
+        for index in 0..IPV6_SLOTS {
+            self.remove_ipv6(index)?;
+        }
         #[cfg(feature = "local-offload")]
         se_table(1, 6, &[0xa0000])?;
         write(NAT + 0x24, 0xff);
@@ -349,7 +476,7 @@ impl Engine {
         write(0x190004, 2);
         wait(0x190004, 2)?;
         self.routes.fill(None);
-        self.entries.fill_with(|| None);
+        self.entries.clear();
         Ok(())
     }
     pub fn expire(&mut self, now: u64) -> Result<(), &'static str> {
@@ -359,14 +486,21 @@ impl Engine {
                 *route = None;
             }
         }
+        if now < self.next_binding_expiry {
+            return Ok(());
+        }
+        self.next_binding_expiry = u64::MAX;
         for (i, b) in self.entries.iter_mut().enumerate() {
             if let Some(entry) = b {
                 if now < entry.expires {
+                    self.next_binding_expiry = self.next_binding_expiry.min(entry.expires);
                     continue;
                 }
-                table(4, i as u16 + 1, &[0; 6])?;
-                table(2, entry.flow.hash(false), &[0])?;
-                table(0, entry.flow.hash(true), &[0])?;
+                let (bank, row, _) = ipv4_location(i);
+                table(bank, row, &[0; 6])?;
+                for hash in entry.hashes {
+                    hash.set(0)?;
+                }
                 *b = None;
             }
         }
@@ -381,7 +515,7 @@ impl Engine {
         remote: [u8; 6],
         until: u64,
     ) -> Result<(), &'static str> {
-        self.install_on(flow, inside, 5, remote, until, || true)
+        self.install_on(flow, inside, self.lan_port, remote, until, || true)
             .map(|_| ())
     }
     pub fn install_on(
@@ -399,13 +533,24 @@ impl Engine {
             }
             return Ok(false);
         }
-        let Some(slot) = self.entries.iter().position(Option::is_none) else {
-            return Ok(false);
-        };
-        let index = slot as u16 + 1;
-        if table(2, flow.hash(false), &[])? != 0 || table(0, flow.hash(true), &[])? != 0 {
+        let slot = self
+            .entries
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.entries.len());
+        if slot >= CAPACITY {
             return Ok(false);
         }
+        let (bank, index, identity) = ipv4_location(slot);
+        if slot == self.entries.len() && self.entries.try_reserve(1).is_err() {
+            return Ok(false);
+        }
+        let Some(snat) = HashPosition::free(flow, false)? else {
+            return Ok(false);
+        };
+        let Some(dnat) = HashPosition::free(flow, true)? else {
+            return Ok(false);
+        };
         let pri = self.station(inside, inside_port)?;
         let public = self.station(remote, 4)?;
         if !authorize() {
@@ -419,21 +564,40 @@ impl Engine {
         let mut data = flow.entry(inside_port);
         data[3] |= 1 << 22; // source router interface index on SNAT, LAN index 0 on DNAT
         data[4] |= (u32::from(pri) << 2) | (u32::from(public) << 13);
-        table(4, index, &data)?;
-        table(2, flow.hash(false), &[u32::from(index)])?;
-        table(0, flow.hash(true), &[u32::from(index)])?;
-        if flow.lookup(false)? != Some(2 * u32::from(index))
-            || flow.lookup(true)? != Some(2 * u32::from(index))
+        let metered = slot < METER_COUNT
+            && self
+                .v6_pair
+                .iter()
+                .enumerate()
+                .all(|(i, v)| v.is_none() || slot != METER_COUNT - 1 - i);
+        if metered {
+            // Nine-bit MIB identity spans the NAPT row's word 4/5 boundary.
+            data[4] |= 1 << 28 | ((slot as u32 & 7) << 29);
+            data[5] |= slot as u32 >> 3;
+            Meter::default().collect(slot);
+        }
+        table(bank, index, &data)?;
+        snat.set(index)?;
+        dnat.set(index)?;
+        if flow.lookup(false)? != Some(identity as u32)
+            || flow.lookup(true)? != Some(identity as u32)
         {
             return Err("live flow lookup");
         }
+        if slot == self.entries.len() {
+            self.entries.push(None);
+        }
         self.entries[slot] = Some(Binding {
+            metered,
+            meter: Meter::default(),
+            hashes: [snat, dnat],
             flow,
             expires: until,
             inside_port,
         });
+        self.next_binding_expiry = self.next_binding_expiry.min(until);
         self.installed += 1;
-        Self::ports(true)?;
+        Self::ports(self.lan_port, true)?;
         Ok(true)
     }
     #[cfg(feature = "local-offload")]
@@ -455,7 +619,7 @@ impl Engine {
     }
     #[cfg(feature = "local-offload")]
     pub fn retire_local(&mut self) -> Result<(), &'static str> {
-        for i in 0..COUNT {
+        for i in 0..self.entries.len() {
             if let Some(b) = self.entries[i].as_ref().filter(|b| b.inside_port == 6) {
                 let f = b.flow;
                 self.retire_tcp(false, f.inside, f.sport, f.remote, f.dport)?;
@@ -500,7 +664,7 @@ impl Engine {
         let Some(slot) = self.routes.iter().position(Option::is_none) else {
             return Ok(());
         };
-        let port = [5, 4][out];
+        let port = [self.lan_port, 4][out];
         let index = self.station(mac, port)?;
         let key = u128::from(index)
             | (u128::from(port) << 11)
@@ -514,7 +678,7 @@ impl Engine {
         self.routes[slot] = Some((ip, until));
         update(0, 0, 1 << 24);
         update(0x20000, (1 << 19) | (1 << 16), 0);
-        Self::ports(true)
+        Self::ports(self.lan_port, true)
     }
     pub fn ppp_guard(
         &mut self,
@@ -555,15 +719,30 @@ impl Engine {
         Ok(())
     }
     pub fn ethernet_guards(tcp_controls: bool, prefixes: [[u8; 3]; 2]) -> Result<(), &'static str> {
+        Self::guard_pair(tcp_controls, prefixes, 5, 1500)
+    }
+    fn guard_pair(
+        tcp_controls: bool,
+        prefixes: [[u8; 3]; 2],
+        lan_port: u8,
+        mtu: u16,
+    ) -> Result<(), &'static str> {
+        if tcp_controls && mtu == 1500 {
+            return crate::acl::native(lan_port, prefixes);
+        }
         crate::acl::start(false)?;
-        for (i, p) in [5, 4].into_iter().enumerate() {
+        write(0x2c004, (1 << 4) | (1 << lan_port));
+        for (i, p) in [lan_port, 4].into_iter().enumerate() {
             crate::acl::Guard::trap_ttl(p, i, 10)?;
         }
-        for (side, port) in [5, 4].into_iter().enumerate() {
+        for (side, port) in [lan_port, 4].into_iter().enumerate() {
             for (n, proto) in [17, 6].into_iter().enumerate() {
                 let mut rule = crate::acl::Guard::new(port);
                 rule.bytes(0, &[8, 0, 0x45]);
                 rule.bytes(11, &[proto]);
+                if mtu < 1500 {
+                    rule.max_ipv4_length(mtu);
+                }
                 rule.bytes(14, &prefixes[side][..2]);
                 rule.bytes(6, &prefixes[side][2..]);
                 if tcp_controls && proto == 6 {
@@ -590,10 +769,12 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|b| !b.flow.udp && b.flow.key(reverse) == (src, sport, dst, dport))
             {
-                let flow = binding.as_ref().unwrap().flow;
-                table(4, slot as u16 + 1, &[0; 6])?;
-                table(2, flow.hash(false), &[0])?;
-                table(0, flow.hash(true), &[0])?;
+                let hashes = binding.as_ref().unwrap().hashes;
+                let (bank, row, _) = ipv4_location(slot);
+                table(bank, row, &[0; 6])?;
+                for hash in hashes {
+                    hash.set(0)?;
+                }
                 *binding = None;
             }
         }
@@ -601,8 +782,33 @@ impl Engine {
         self.restore_native_lan()?;
         Ok(())
     }
+    pub fn collect_meters(&mut self, now: u64) {
+        if now < self.next_sample {
+            return;
+        }
+        self.next_sample = now.saturating_add(100);
+        for (index, pair) in self.v6_pair.iter().enumerate() {
+            if pair.is_some() {
+                self.v6_meter[index].collect(METER_COUNT - 1 - index);
+            }
+        }
+        for (slot, binding) in self.entries.iter_mut().take(METER_COUNT).enumerate() {
+            if let Some(binding) = binding.as_mut().filter(|b| b.metered) {
+                binding.meter.collect(slot);
+            }
+        }
+    }
+    pub fn binding(&self, flow: Flow, now: u64) -> Option<(usize, Option<Meter>)> {
+        self.entries.iter().enumerate().find_map(|(slot, binding)| {
+            let binding = binding.as_ref()?;
+            (binding.flow == flow && now < binding.expires).then_some((
+                ipv4_location(slot).2,
+                binding.metered.then_some(binding.meter),
+            ))
+        })
+    }
     pub fn sample(&mut self) {
-        for n in 0..3 {
+        for n in 0..(2 * (self.entries.len() + 1)).div_ceil(32) {
             self.visits += u64::from(read(0x189000 + 4 * n).count_ones());
         }
     }
@@ -631,7 +837,9 @@ pub fn translated_return(meta: [u32; 3]) -> bool {
     meta[0] & 0xfff == (6 << 6 | 4) && meta[2] & (1 << 6) != 0 && meta[2] >> 24 == 0
 }
 
-pub fn mib(index: u16) -> u32 { read(0x380000 + 4 * usize::from(index)) }
+pub fn mib(index: u16) -> u32 {
+    read(0x380000 + 4 * usize::from(index))
+}
 
 pub fn counters() {
     use core::fmt::Write;

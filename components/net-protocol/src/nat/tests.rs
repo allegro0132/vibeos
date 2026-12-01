@@ -577,6 +577,15 @@ fn bounded_hash_probe_exhaustion_preserves_existing_mappings() {
         Err(Error::MappingCapacity)
     );
     assert_eq!(t.active_counts(1), (8, 8));
+    let mut wide = Table::<32, 128>::new_boxed_with_probes(config(), 91, 16).unwrap();
+    for port in &ports {
+        let (result, request) = send(&mut wide, OUT, udp(LAN, REMOTE, *port, 53), 1);
+        assert!(result.is_ok());
+        let external = word(&request, 34);
+        let (result, response) = send(&mut wide, IN, udp(REMOTE, WAN, 53, external), 1);
+        assert!(result.is_ok());
+        assert_eq!(word(&response, 36), *port);
+    }
     for (internal, external) in ports[..8].iter().zip(allocated) {
         let (r, f) = send(&mut t, IN, udp(REMOTE, WAN, 53, external), 2);
         assert!(r.is_ok());

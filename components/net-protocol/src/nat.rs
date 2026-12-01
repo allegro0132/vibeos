@@ -1,7 +1,7 @@
 //! Bounded, single-owner NAT44 mapping and return-flow policy.
 //!
 //! Mapping keys exclude the remote endpoint (endpoint-independent mapping).
-//! Permissions include the remote IP/port. Lookups use at most eight probes;
+//! Permissions include the remote IP/port. The default probe limit is eight;
 //! collisions/full tables fail closed without evicting live flows. No allocation
 //! occurs during forwarding. A transition into TCP closing/closed scans the
 //! bounded flow table to release the historical established mapping deadline.
@@ -336,6 +336,7 @@ pub struct Table<const M: usize, const F: usize> {
     generation: u64,
     last_now: u64,
     seed: u64,
+    probes: usize,
 }
 impl<const M: usize, const F: usize> Table<M, F> {
     pub fn new(config: Config, seed: u64) -> Result<Self, Error> {
@@ -354,12 +355,20 @@ impl<const M: usize, const F: usize> Table<M, F> {
             generation: 0,
             last_now: 0,
             seed,
+            probes: PROBES,
         })
     }
     /// Heap-constructed table for capacities too large to build on a kernel
     /// stack and move. Every slot is written in place; behavior is otherwise
     /// identical to [`Table::new`].
     pub fn new_boxed(config: Config, seed: u64) -> Result<alloc::boxed::Box<Self>, Error> {
+        Self::new_boxed_with_probes(config, seed, PROBES)
+    }
+    /// Reserve a larger bounded collision window for a high-occupancy product table.
+    pub fn new_boxed_with_probes(config: Config, seed: u64, probes: usize) -> Result<alloc::boxed::Box<Self>, Error> {
+        if !(1..=64).contains(&probes) {
+            return Err(Error::Configuration);
+        }
         if M == 0 || M > 16384 || F == 0 || !config.valid() {
             return Err(Error::Configuration);
         }
@@ -387,6 +396,7 @@ impl<const M: usize, const F: usize> Table<M, F> {
             addr_of_mut!((*raw).generation).write(0);
             addr_of_mut!((*raw).last_now).write(0);
             addr_of_mut!((*raw).seed).write(seed);
+            addr_of_mut!((*raw).probes).write(probes);
             Ok(table.assume_init())
         }
     }
@@ -535,7 +545,7 @@ impl<const M: usize, const F: usize> Table<M, F> {
             ^ ((key.protocol as u64) << 48));
         let start = (hash % M as u64) as usize;
         let mut free = None;
-        for probe in 0..PROBES.min(M) {
+        for probe in 0..self.probes.min(M) {
             let i = (start + probe) % M;
             match self.mappings[i] {
                 Some(m) if m.until > now => {
@@ -543,6 +553,9 @@ impl<const M: usize, const F: usize> Table<M, F> {
                         return Ok((i, false));
                     }
                 }
+                // Individual expired slots retain their value until reused. A never-used
+                // slot ends the probe chain; a full clear resets the entire table.
+                None => return Ok((free.unwrap_or(i), true)),
                 _ => {
                     if free.is_none() {
                         free = Some(i);
@@ -566,7 +579,7 @@ impl<const M: usize, const F: usize> Table<M, F> {
             ^ ((remote.port as u64) << 32));
         let start = (hash % F as u64) as usize;
         let mut free = None;
-        for probe in 0..PROBES.min(F) {
+        for probe in 0..self.probes.min(F) {
             let i = (start + probe) % F;
             match self.flows[i] {
                 Some(f) if self.live_flow(f, now) => {
@@ -574,6 +587,9 @@ impl<const M: usize, const F: usize> Table<M, F> {
                         return Ok((i, false));
                     }
                 }
+                // Individual expired slots retain their value until reused. A never-used
+                // slot ends the probe chain; a full clear resets the entire table.
+                None => return Ok((free.unwrap_or(i), true)),
                 _ => {
                     if free.is_none() {
                         free = Some(i);

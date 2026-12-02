@@ -283,6 +283,7 @@ impl Meter {
     }
 }
 struct Binding {
+    inside_mac: [u8; 6],
     metered: bool,
     meter: Meter,
     hashes: [HashPosition; 2],
@@ -295,6 +296,11 @@ pub struct Engine {
     next_sample: u64,
     next_binding_expiry: u64,
     pub lan_port: u8,
+    lan_mask: u8,
+    station_rules: [Option<([u8; 6], u8, u32)>; 6],
+    ipv6_rules: [Option<usize>; IPV6_SLOTS],
+    prefix: [u8; 3],
+    mtu: u16,
     v6_ready: bool,
     pub v6_meter: [Meter; IPV6_SLOTS],
     v6_pair: [Option<ipv6::Flow>; IPV6_SLOTS],
@@ -337,10 +343,35 @@ impl Engine {
         lan_port: u8,
         mtu: u16,
     ) -> Result<Self, &'static str> {
-        if lan_port > 5 || lan_port == 4 || session.is_some() && lan_port != 5 {
-            return Err("unsupported DPNS port pair");
+        if lan_port > 5 {
+            return Err("invalid LAN port");
         }
-        Self::ports(lan_port, false)?;
+        Self::start_ports(
+            lan,
+            wan,
+            inside,
+            outside,
+            session,
+            ethernet_prefixes,
+            1 << lan_port,
+            mtu,
+        )
+    }
+    pub fn start_ports(
+        lan: [u8; 6],
+        wan: [u8; 6],
+        inside: u32,
+        outside: u32,
+        session: Option<u16>,
+        ethernet_prefixes: [[u8; 3]; 2],
+        lan_mask: u8,
+        mtu: u16,
+    ) -> Result<Self, &'static str> {
+        if lan_mask == 0 || lan_mask & !0x2f != 0 || session.is_some() && lan_mask != 1 << 5 {
+            return Err("invalid DPNS LAN membership");
+        }
+        let lan_port = lan_mask.trailing_zeros() as u8;
+        Self::ports(lan_mask, false)?;
         write(0x383024, (1 << 8) | (1 << 4) | 1);
         crate::acl::reset()?;
         write(0x190004, 2);
@@ -361,7 +392,7 @@ impl Engine {
             (1 << 31) | (7 << 24) | (3 << 15) | (1 << 8),
         );
         se_table(14, 1, &[0x0fff_ffff])?;
-        let members = (1u32 << lan_port) | (1 << 4) | (1 << 6);
+        let members = u32::from(lan_mask) | (1 << 4) | (1 << 6);
         se_table(13, 0, &[0x00fffff1, members << 19, 0])?;
         // The isolation RAM has 64 keys, including packet-family metadata.
         // Both bitmap fields must include the native pair and the CPU port.
@@ -369,7 +400,7 @@ impl Engine {
         for index in 0..64 {
             se_table(17, index, &[isolation as u32, (isolation >> 32) as u32])?;
         }
-        for port in [4u16, u16::from(lan_port), 6] {
+        for port in (0..7u16).filter(|p| members & (1 << p) != 0) {
             se_table(10, port, &[0x8100])?;
             se_table(11, port, &[0x81008100])?;
             se_table(12, port, &[0x17, 0, u32::from(port)])?;
@@ -415,7 +446,11 @@ impl Engine {
             se_table(16, 1, &[0x21, 0x11000000 | u32::from(id)])?;
         }
         if session.is_none() {
-            Self::guard_pair(true, ethernet_prefixes, lan_port, mtu)?;
+            if lan_mask.count_ones() > 1 || mtu == 1500 {
+                crate::acl::native(lan_mask, ethernet_prefixes, [lan, wan], mtu)?;
+            } else {
+                Self::guard_pair(true, ethernet_prefixes, lan_port, mtu)?;
+            }
         }
         update(NAT + 0x18, 0xf << 8, 1 << 8); // separate DNAT and SNAT counters
         table(8, 0, &[outside])?;
@@ -437,6 +472,11 @@ impl Engine {
             next_sample: 0,
             next_binding_expiry: u64::MAX,
             lan_port,
+            lan_mask,
+            station_rules: [None; 6],
+            ipv6_rules: [None; IPV6_SLOTS],
+            prefix: ethernet_prefixes[0],
+            mtu,
             v6_meter: [Meter::default(); IPV6_SLOTS],
             v6_ready: session.is_none() && mtu == 1500,
             v6_pair: [None; IPV6_SLOTS],
@@ -450,8 +490,8 @@ impl Engine {
             visits: 0,
         })
     }
-    fn ports(lan_port: u8, fast: bool) -> Result<(), &'static str> {
-        for p in [4, u16::from(lan_port)] {
+    fn ports(lan_mask: u8, fast: bool) -> Result<(), &'static str> {
+        for p in (0..6u16).filter(|p| (lan_mask | (1 << 4)) & (1 << p) != 0) {
             se_table(
                 1,
                 p,
@@ -465,7 +505,7 @@ impl Engine {
         Ok(())
     }
     pub fn clear(&mut self) -> Result<(), &'static str> {
-        Self::ports(self.lan_port, false)?;
+        Self::ports(self.lan_mask, false)?;
         for index in 0..IPV6_SLOTS {
             self.remove_ipv6(index)?;
         }
@@ -518,6 +558,32 @@ impl Engine {
         self.install_on(flow, inside, self.lan_port, remote, until, || true)
             .map(|_| ())
     }
+    pub fn multiple_lans(&self) -> bool {
+        self.lan_mask.count_ones() > 1
+    }
+    fn free_rule_pair(&mut self) -> Result<Option<usize>, &'static str> {
+        for i in 0..6 {
+            if self.ipv6_rules.contains(&Some(i)) {
+                continue;
+            }
+            if let Some((mac, port, ip)) = self.station_rules[i] {
+                if self
+                    .entries
+                    .iter()
+                    .flatten()
+                    .any(|b| b.inside_mac == mac && b.inside_port == port && b.flow.inside == ip)
+                {
+                    continue;
+                }
+                for row in [1 + 2 * i, 2 + 2 * i] {
+                    crate::acl::mode(35, row, 0)?;
+                }
+                self.station_rules[i] = None;
+            }
+            return Ok(Some(i));
+        }
+        Ok(None)
+    }
     pub fn install_on(
         &mut self,
         flow: Flow,
@@ -551,10 +617,30 @@ impl Engine {
         let Some(dnat) = HashPosition::free(flow, true)? else {
             return Ok(false);
         };
+        if inside_port != 6 && (inside_port > 5 || self.lan_mask & (1 << inside_port) == 0) {
+            return Ok(false);
+        }
         let pri = self.station(inside, inside_port)?;
         let public = self.station(remote, 4)?;
         if !authorize() {
             return Ok(false);
+        }
+        if self.lan_mask.count_ones() > 1
+            && !self
+                .station_rules
+                .contains(&Some((inside, inside_port, flow.inside)))
+        {
+            let Some(i) = self.free_rule_pair()? else {
+                return Ok(false);
+            };
+            crate::acl::ipv4_pair(
+                1 + 2 * i,
+                inside_port,
+                self.prefix,
+                Some((Some((inside, flow.inside as u8)), self.router_macs[0])),
+                self.mtu,
+            )?;
+            self.station_rules[i] = Some((inside, inside_port, flow.inside));
         }
         #[cfg(feature = "local-offload")]
         if inside_port == 6 && !self.local_isolated {
@@ -588,6 +674,7 @@ impl Engine {
             self.entries.push(None);
         }
         self.entries[slot] = Some(Binding {
+            inside_mac: inside,
             metered,
             meter: Meter::default(),
             hashes: [snat, dnat],
@@ -597,7 +684,7 @@ impl Engine {
         });
         self.next_binding_expiry = self.next_binding_expiry.min(until);
         self.installed += 1;
-        Self::ports(self.lan_port, true)?;
+        Self::ports(self.lan_mask, true)?;
         Ok(true)
     }
     #[cfg(feature = "local-offload")]
@@ -678,7 +765,7 @@ impl Engine {
         self.routes[slot] = Some((ip, until));
         update(0, 0, 1 << 24);
         update(0x20000, (1 << 19) | (1 << 16), 0);
-        Self::ports(self.lan_port, true)
+        Self::ports(self.lan_mask, true)
     }
     pub fn ppp_guard(
         &mut self,
@@ -727,9 +814,6 @@ impl Engine {
         lan_port: u8,
         mtu: u16,
     ) -> Result<(), &'static str> {
-        if tcp_controls && mtu == 1500 {
-            return crate::acl::native(lan_port, prefixes);
-        }
         crate::acl::start(false)?;
         write(0x2c004, (1 << 4) | (1 << lan_port));
         for (i, p) in [lan_port, 4].into_iter().enumerate() {

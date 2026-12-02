@@ -184,7 +184,12 @@ pub fn reset() -> Result<(), &'static str> {
 }
 /// Mode 7 supplies the parsed IPv4 source address, freeing a wire extractor
 /// for IPv6 TCP flags. A miss in either family always goes to the CPU.
-pub fn native(lan: u8, prefixes: [[u8; 3]; 2]) -> Result<(), &'static str> {
+pub fn native(
+    ports: u8,
+    prefixes: [[u8; 3]; 2],
+    router: [[u8; 6]; 2],
+    mtu: u16,
+) -> Result<(), &'static str> {
     reset()?;
     update(0x190008, 7 << 9, 3 << 9);
     extractors([12, 14, 18, 66, 20, 22, 46, 16]);
@@ -197,30 +202,61 @@ pub fn native(lan: u8, prefixes: [[u8; 3]; 2]) -> Result<(), &'static str> {
     ttl.field(448, 16, 0x0800);
     ttl.field(537, 7, 0); // TTL zero or one
     ttl.install(0)?;
-    for (side, port) in [lan, 4].into_iter().enumerate() {
-        for (i, proto) in [17u8, 6].into_iter().enumerate() {
-            let mut rule = V6Guard::any();
-            rule.field(127, 5, port.into());
-            let [a, b, c] = prefixes[side];
-            rule.field(145, 24, u32::from_be_bytes([0, a, b, c]).into());
-            rule.field(448, 16, 0x0800);
-            rule.field(472, 8, 0x45);
-            rule.field(512, 14, 0); // unfragmented, DF may be set
-            rule.field(527, 1, 0);
-            rule.field(528, 8, proto.into());
-            if proto == 6 {
-                rule.field(544, 3, 0);
-                rule.field(548, 12, 0x501);
-            }
-            rule.install(1 + 2 * side + i)?;
-        }
+    if ports.count_ones() == 1 {
+        ipv4_pair(1, ports.trailing_zeros() as u8, prefixes[0], None, mtu)?;
+        ipv4_pair(3, 4, prefixes[1], None, mtu)?;
+    } else {
+        ipv4_pair(13, 4, prefixes[1], Some((None, router[1])), mtu)?;
     }
     update(
         0x2c000,
         (0x3f << 19) | (3 << 25) | (1 << 16),
         (7 << 19) | (7 << 22) | (3 << 25),
     );
-    write(0x2c004, (1 << 4) | (1 << lan));
+    write(0x2c004, (1 << 4) | u32::from(ports));
+    Ok(())
+}
+pub(super) fn ipv4_pair(
+    first: usize,
+    port: u8,
+    prefix: [u8; 3],
+    macs: Option<(Option<([u8; 6], u8)>, [u8; 6])>,
+    mtu: u16,
+) -> Result<(), &'static str> {
+    for (i, proto) in [17u8, 6].into_iter().enumerate() {
+        let mut rule = V6Guard::any();
+        rule.field(127, 5, port.into());
+        if let Some((source, dest)) = macs {
+            if let Some((_, host)) = source {
+                rule.field(137, 8, u128::from(host));
+            }
+            for (at, mac) in [(31, source.map(|s| s.0)), (79, Some(dest))] {
+                if let Some(mac) = mac {
+                    rule.field(
+                        at,
+                        48,
+                        mac.into_iter().fold(0u128, |v, b| (v << 8) | u128::from(b)),
+                    );
+                }
+            }
+        }
+        if mtu < 1500 {
+            let bits = (mtu + 1).ilog2() as usize;
+            rule.field(560 + bits, 16 - bits, 0);
+        }
+        let [a, b, c] = prefix;
+        rule.field(145, 24, u32::from_be_bytes([0, a, b, c]).into());
+        rule.field(448, 16, 0x0800);
+        rule.field(472, 8, 0x45);
+        rule.field(512, 14, 0); // unfragmented, DF may be set
+        rule.field(527, 1, 0);
+        rule.field(528, 8, proto.into());
+        if proto == 6 {
+            rule.field(544, 3, 0);
+            rule.field(548, 12, 0x501);
+        }
+        rule.install(first + i)?;
+    }
     Ok(())
 }
 pub fn start(ppp: bool) -> Result<(), &'static str> {

@@ -118,6 +118,7 @@ impl super::Engine {
         ports: [u16; 2],
         udp: bool,
         neighbors: [[u8; 6]; 2],
+        port: u8,
     ) -> Result<bool, &'static str> {
         if self.free_ipv6_slot() != Some(index) {
             return Ok(false);
@@ -132,9 +133,21 @@ impl super::Engine {
         if table(2, flow.hash(false), &[])? != 0 || table(0, flow.hash(true), &[])? != 0 {
             return Ok(false);
         }
-        let lan = self.station(neighbors[0], self.lan_port)?;
+        if port > 5 || self.lan_mask & (1 << port) == 0 {
+            return Ok(false);
+        }
+        let rule_pair = if self.lan_mask.count_ones() > 1 {
+            let Some(i) = self.free_rule_pair()? else {
+                return Ok(false);
+            };
+            self.ipv6_rules[index] = Some(i);
+            1 + 2 * i
+        } else {
+            6 + 2 * index
+        };
+        let lan = self.station(neighbors[0], port)?;
         let wan = self.station(neighbors[1], 4)?;
-        Self::ports(self.lan_port, false)?;
+        Self::ports(self.lan_mask, false)?;
         let router = 8 + index as u16;
         let row = super::IPV6_ROW - index as u16;
         let meter = super::METER_COUNT - 1 - index;
@@ -144,7 +157,7 @@ impl super::Engine {
         }
         let shift = 16 * (index % 2);
         super::update(0xb0 + 4 * (index / 2), 0x1ff << shift, 1 << (8 + shift)); // exact inside /128
-        let mut data = flow.entry(router, self.lan_port, lan, wan);
+        let mut data = flow.entry(router, port, lan, wan);
         // Paired IPv6 rows acquire free counters from the high end.
         data[10] |= 1 << 28 | ((meter as u32 & 7) << 29);
         data[11] |= meter as u32 >> 3;
@@ -158,11 +171,8 @@ impl super::Engine {
             }
             let i = usize::from(reverse);
             let (src, sp, dst, dp) = flow.endpoints(reverse);
-            let mut rule = crate::acl::V6Guard::ethernet(
-                [self.lan_port, 4][i],
-                neighbors[i],
-                self.router_macs[i],
-            );
+            let mut rule =
+                crate::acl::V6Guard::ethernet([port, 4][i], neighbors[i], self.router_macs[i]);
             // Match bare UDP, a non-expiring hop limit and payload <= 1023.
             // The ordinary stack handles extension headers, other hop limits and PMTU.
             rule.route(src, dst, if udp { 17 } else { 6 }, 64, (0, 10));
@@ -170,18 +180,18 @@ impl super::Engine {
                 rule.tcp_data();
             }
             rule.ports(sp, dp);
-            rule.install(6 + 2 * index + i)?;
+            rule.install(rule_pair + i)?;
         }
         self.v6_meter[index] = super::Meter::default();
         self.v6_pair[index] = Some(flow);
-        Self::ports(self.lan_port, true)?;
+        Self::ports(self.lan_mask, true)?;
         Ok(true)
     }
     pub fn withdraw_ipv6(&mut self, index: usize) -> Result<(), &'static str> {
-        Self::ports(self.lan_port, false)?;
+        Self::ports(self.lan_mask, false)?;
         self.remove_ipv6(index)?;
         if self.entries.iter().any(Option::is_some) || self.v6_pair.iter().any(Option::is_some) {
-            Self::ports(self.lan_port, true)?;
+            Self::ports(self.lan_mask, true)?;
         }
         Ok(())
     }
@@ -189,7 +199,10 @@ impl super::Engine {
         let Some(flow) = self.v6_pair[index].take() else {
             return Ok(());
         };
-        for row in [6 + 2 * index, 7 + 2 * index] {
+        let first = self.ipv6_rules[index]
+            .take()
+            .map_or(6 + 2 * index, |i| 1 + 2 * i);
+        for row in [first, first + 1] {
             crate::acl::mode(35, row, 0)?;
         }
         table(6, super::IPV6_ROW - index as u16, &[0; 14])?;

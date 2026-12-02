@@ -2,6 +2,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use core::{arch::asm, ptr};
+mod encapsulation;
 mod ipv6;
 const BASE: usize = 0x11000000;
 const NAT: usize = 0x188000;
@@ -105,7 +106,7 @@ impl Flow {
 fn hash_key(key: [u8; 37]) -> u16 {
     crc16(key, 0x1021) & 0xfff
 }
-fn crc16(key: [u8; 37], polynomial: u16) -> u16 {
+fn crc16<const N: usize>(key: [u8; N], polynomial: u16) -> u16 {
     let mut crc = 0u16;
     for byte in key {
         crc ^= (byte as u16) << 8;
@@ -211,35 +212,37 @@ fn se_table(id: u32, index: u16, data: &[u32]) -> Result<u32, &'static str> {
 fn mac_num(mac: [u8; 6]) -> u64 {
     mac.into_iter().fold(0, |v, b| (v << 8) | u64::from(b))
 }
-fn mac_entry(index: u16, mac: [u8; 6], port: u8, term: bool) -> Result<(), &'static str> {
+fn mac_entry(index: u16, mac: [u8; 6], port: u8, term: bool, vid: u16) -> Result<(), &'static str> {
     let addr = mac_num(mac);
     let mut entry = [0u32; 5];
     entry[0] = ((if term { 2 } else { 1 }) << 22) | (2 << 24) | ((term as u32) << 26);
     entry[1] = 1 << (9 + port);
     entry[2] = (addr << 4) as u32;
-    entry[3] = (addr >> 28) as u32;
+    entry[3] = (addr >> 28) as u32 | (u32::from(vid) << 20);
     entry[4] = 2;
     se_table(7, index, &entry)?;
     {
-        let mut crc = 0u16;
-        for b in mac {
-            crc ^= u16::from(b) << 8;
-            for _ in 0..8 {
-                crc = if crc & 0x8000 != 0 {
-                    (crc << 1) ^ 0x1021
-                } else {
-                    crc << 1
-                }
+        // Equal MACs on different VIDs share a hash and occupy different layers.
+        let mut base = 0;
+        let mut hash = None;
+        for (layer, width) in [10, 9, 9, 8, 8, 7, 7, 7, 6, 6].into_iter().enumerate() {
+            if layer == 3 {
+                base = 0;
             }
+            let bank = if layer < 3 { 5 } else { 6 };
+            let poly = if layer % 2 == 0 { 0x1021 } else { 0x8005 };
+            let offset = base + (crc16(mac, poly) & ((1 << width) - 1));
+            let prior = se_table(bank, offset, &[])?;
+            if prior == 0 || prior == u32::from(index) {
+                hash = Some((bank, offset));
+                break;
+            }
+            base += 1 << width;
         }
-        let h = crc & 1023;
-        let prior = se_table(5, h, &[])?;
-        if prior != 0 && prior != u32::from(index) {
-            return Err("MAC hash occupied");
-        }
-        se_table(5, h, &[index as u32])?;
+        let (bank, offset) = hash.ok_or("MAC hash occupied")?;
+        se_table(bank, offset, &[u32::from(index)])?;
         write(0x198100, addr as u32);
-        write(0x198104, (addr >> 32) as u32);
+        write(0x198104, (addr >> 32) as u32 | (u32::from(vid) << 16));
         write(0x198108, 0);
         write(0x180030, 1);
         wait(0x180030, 1)?;
@@ -297,6 +300,10 @@ pub struct Engine {
     next_binding_expiry: u64,
     pub lan_port: u8,
     lan_mask: u8,
+    tags: [u16; 6],
+    lan_intfs: [u8; 6],
+    session: Option<u16>,
+    ppp_clients: [Option<(u8, [u8; 6], u32, u16, bool)>; 7],
     station_rules: [Option<([u8; 6], u8, u32)>; 6],
     ipv6_rules: [Option<usize>; IPV6_SLOTS],
     prefix: [u8; 3],
@@ -367,7 +374,31 @@ impl Engine {
         lan_mask: u8,
         mtu: u16,
     ) -> Result<Self, &'static str> {
-        if lan_mask == 0 || lan_mask & !0x2f != 0 || session.is_some() && lan_mask != 1 << 5 {
+        Self::start_tagged(
+            lan,
+            wan,
+            inside,
+            outside,
+            session,
+            ethernet_prefixes,
+            lan_mask,
+            mtu,
+            [0; 6],
+        )
+    }
+    pub fn start_tagged(
+        lan: [u8; 6],
+        wan: [u8; 6],
+        inside: u32,
+        outside: u32,
+        session: Option<u16>,
+        ethernet_prefixes: [[u8; 3]; 2],
+        lan_mask: u8,
+        mtu: u16,
+        tags: [u16; 6],
+    ) -> Result<Self, &'static str> {
+        let tagged = tags.iter().any(|&v| v != 0);
+        if lan_mask == 0 || lan_mask & !0x2f != 0 || tags.iter().any(|&v| v > 4094) {
             return Err("invalid DPNS LAN membership");
         }
         let lan_port = lan_mask.trailing_zeros() as u8;
@@ -434,18 +465,56 @@ impl Engine {
             write(r, v);
         }
         for (idx, mac) in [lan, wan].into_iter().enumerate() {
-            let value = (u64::from(session.is_some()) << 61)
+            let vid = if idx == 1 {
+                tags[4]
+            } else {
+                tags[usize::from(lan_port)]
+            };
+            let value = u64::from(vid)
+                | (u64::from(session.is_some()) << 61)
                 | (1u64 << 63)
                 | ((idx as u64) << 62)
                 | (mac_num(mac) << 12);
             se_table(9, idx as u16, &[value as u32, (value >> 32) as u32, 0, 0])?;
-            mac_entry(1 + idx as u16, mac, 6, true)?;
+            mac_entry(1 + idx as u16, mac, 6, true, vid)?;
+        }
+        let mut lan_intfs = [0u8; 6];
+        let mut next_intf = 2u8;
+        for p in (0..6).filter(|p| lan_mask & (1 << p) != 0) {
+            if tags[p] == tags[usize::from(lan_port)] {
+                continue;
+            }
+            if let Some(other) = (0..p).find(|&q| lan_mask & (1 << q) != 0 && tags[q] == tags[p]) {
+                lan_intfs[p] = lan_intfs[other];
+                continue;
+            }
+            // Keep station MAC rows (starting at 4) separate from router terminations.
+            let intf = next_intf;
+            next_intf += 1;
+            lan_intfs[p] = intf;
+            let value = (1u64 << 63)
+                | (u64::from(session.is_some()) << 61)
+                | (mac_num(lan) << 12)
+                | u64::from(tags[p]);
+            se_table(9, intf.into(), &[value as u32, (value >> 32) as u32, 0, 0])?;
+            mac_entry(68 + u16::from(intf), lan, 6, true, tags[p])?;
+        }
+        if tagged {
+            Self::tag_egress(lan_mask, tags)?;
         }
         if let Some(id) = session {
-            crate::acl::start(true)?;
+            if tagged || lan_mask.count_ones() > 1 {
+                let (offsets, _) = Self::ppp_offsets(tags, lan_mask);
+                crate::acl::encapsulated(lan_mask, offsets)?;
+            } else {
+                crate::acl::start(true)?;
+                write(0x2c004, (1 << 4) | u32::from(lan_mask));
+            }
             se_table(16, 1, &[0x21, 0x11000000 | u32::from(id)])?;
         }
-        if session.is_none() {
+        if tagged && session.is_none() {
+            Self::tagged_guards(lan_mask, tags, ethernet_prefixes, [lan, wan], mtu)?;
+        } else if session.is_none() {
             if lan_mask.count_ones() > 1 || mtu == 1500 {
                 crate::acl::native(lan_mask, ethernet_prefixes, [lan, wan], mtu)?;
             } else {
@@ -462,7 +531,7 @@ impl Engine {
             (1 << 29) | (7 << 24) | (7 << 19),
             (1 << 24) | (1 << 19) | (1 << 18),
         );
-        update(0x1800c0, 0x3ffff, (1 << 17) | 4);
+        update(0x1800c0, 0x3ffff, (1 << 17) | (u32::from(tags[4]) << 5) | 4);
         update(0, 1 << 24, 0);
         update(0x20000, 1 << 16, 1 << 19);
         update(0x1c00c, 0, (1 << 25) | (1 << 26));
@@ -473,12 +542,18 @@ impl Engine {
             next_binding_expiry: u64::MAX,
             lan_port,
             lan_mask,
+            tags,
+            lan_intfs,
+            session,
+            ppp_clients: [None; 7],
             station_rules: [None; 6],
             ipv6_rules: [None; IPV6_SLOTS],
             prefix: ethernet_prefixes[0],
             mtu,
             v6_meter: [Meter::default(); IPV6_SLOTS],
-            v6_ready: session.is_none() && mtu == 1500,
+            v6_ready: (!tagged || Self::same_tag_depth(tags, lan_mask))
+                && session.is_none()
+                && mtu == 1500,
             v6_pair: [None; IPV6_SLOTS],
             router_macs: [lan, wan],
             routes: [None; 32],
@@ -620,12 +695,16 @@ impl Engine {
         if inside_port != 6 && (inside_port > 5 || self.lan_mask & (1 << inside_port) == 0) {
             return Ok(false);
         }
+        if inside_port == 6 && (self.lan_mask != 1 << 5 || self.tags != [0; 6]) {
+            return Ok(false);
+        }
         let pri = self.station(inside, inside_port)?;
         let public = self.station(remote, 4)?;
         if !authorize() {
             return Ok(false);
         }
-        if self.lan_mask.count_ones() > 1
+        if self.session.is_none()
+            && self.lan_mask.count_ones() > 1
             && !self
                 .station_rules
                 .contains(&Some((inside, inside_port, flow.inside)))
@@ -633,13 +712,26 @@ impl Engine {
             let Some(i) = self.free_rule_pair()? else {
                 return Ok(false);
             };
-            crate::acl::ipv4_pair(
-                1 + 2 * i,
-                inside_port,
-                self.prefix,
-                Some((Some((inside, flow.inside as u8)), self.router_macs[0])),
-                self.mtu,
-            )?;
+            if self.tags.iter().any(|&v| v != 0) {
+                Self::tag_station(
+                    1 + 2 * i,
+                    inside_port,
+                    self.tags,
+                    self.lan_mask,
+                    Some((inside, flow.inside)),
+                    self.router_macs[0],
+                    self.prefix,
+                    self.mtu,
+                )?;
+            } else {
+                crate::acl::ipv4_pair(
+                    1 + 2 * i,
+                    inside_port,
+                    self.prefix,
+                    Some((Some((inside, flow.inside as u8)), self.router_macs[0])),
+                    self.mtu,
+                )?;
+            }
             self.station_rules[i] = Some((inside, inside_port, flow.inside));
         }
         #[cfg(feature = "local-offload")]
@@ -648,6 +740,14 @@ impl Engine {
             self.local_isolated = true;
         }
         let mut data = flow.entry(inside_port);
+        let lan_intf = u32::from(
+            self.lan_intfs
+                .get(usize::from(inside_port))
+                .copied()
+                .unwrap_or(0),
+        );
+        data[3] |= lan_intf << 28;
+        data[4] |= lan_intf >> 4;
         data[3] |= 1 << 22; // source router interface index on SNAT, LAN index 0 on DNAT
         data[4] |= (u32::from(pri) << 2) | (u32::from(public) << 13);
         let metered = slot < METER_COUNT
@@ -734,7 +834,13 @@ impl Engine {
             .position(Option::is_none)
             .ok_or("MAC table full")?;
         let index = i as u16 + 4;
-        mac_entry(index, mac, port, false)?;
+        mac_entry(
+            index,
+            mac,
+            port,
+            false,
+            self.tags.get(usize::from(port)).copied().unwrap_or(0),
+        )?;
         self.stations[i] = Some((mac, port));
         Ok(index)
     }
@@ -780,7 +886,7 @@ impl Engine {
         let Some(i) = self.lengths.iter().position(Option::is_none) else {
             return Ok(());
         };
-        let mut lan = crate::acl::Guard::new(5);
+        let mut lan = crate::acl::Guard::new(self.lan_port);
         lan.bytes(0, &[8, 0, 0x45]);
         lan.bytes(4, &length.to_be_bytes());
         lan.transport(udp);

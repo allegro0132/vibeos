@@ -132,9 +132,12 @@ impl V6Guard {
         g.field(448, 16, 0x86dd);
         g
     }
-    pub fn route(&mut self, src: [u8; 16], dst: [u8; 16], next: u8, hop: u8, length: (u16, u32)) {
+    pub(super) fn addresses(&mut self, src: [u8; 16], dst: [u8; 16]) {
         self.field(137, 128, u128::from_be_bytes(src));
         self.field(265, 128, u128::from_be_bytes(dst));
+    }
+    pub fn route(&mut self, src: [u8; 16], dst: [u8; 16], next: u8, hop: u8, length: (u16, u32)) {
+        self.addresses(src, dst);
         self.field(
             480 + length.1 as usize,
             16 - length.1 as usize,
@@ -283,6 +286,51 @@ pub fn start(ppp: bool) -> Result<(), &'static str> {
     );
     write(0x2c004, (1 << 4) | (1 << 5));
     Ok(())
+}
+
+// Mode 7 retains the parsed station IP and both MACs while the wire
+// extractors distinguish a native frame from an 802.1Q or PPPoE frame.
+pub(crate) fn encapsulated(ports: u8, offsets: [u32; 8]) -> Result<(), &'static str> {
+    reset()?;
+    update(0x190008, 7 << 9, 3 << 9);
+    extractors(offsets);
+    let mut miss = V6Guard::any();
+    miss.key[0] = 2;
+    miss.install(15)?;
+    update(
+        0x2c000,
+        (0x3f << 19) | (3 << 25) | (1 << 16),
+        (7 << 19) | (7 << 22) | (3 << 25),
+    );
+    write(0x2c004, (1 << 4) | u32::from(ports));
+    Ok(())
+}
+
+impl V6Guard {
+    pub(crate) fn ingress(port: u8, dest: [u8; 6], source: Option<[u8; 6]>) -> Self {
+        let mut rule = Self::any();
+        rule.field(127, 5, port.into());
+        for (bit, mac) in [(79, Some(dest)), (31, source)] {
+            if let Some(mac) = mac {
+                rule.field(
+                    bit,
+                    48,
+                    mac.into_iter().fold(0, |n, b| (n << 8) | u128::from(b)),
+                );
+            }
+        }
+        rule
+    }
+    pub(crate) fn match_bits(&mut self, bit: usize, width: usize, value: u32) {
+        self.field(bit, width, value.into());
+    }
+    pub(crate) fn slice(&mut self, index: usize, value: u16, mask: u16) {
+        for bit in 0..16 {
+            if mask & (1 << bit) != 0 {
+                self.field(448 + index * 16 + bit, 1, ((value >> bit) & 1).into());
+            }
+        }
+    }
 }
 
 fn extractors(offsets: [u32; 8]) {

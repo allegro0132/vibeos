@@ -120,7 +120,7 @@ impl super::Engine {
         neighbors: [[u8; 6]; 2],
         port: u8,
     ) -> Result<bool, &'static str> {
-        if self.free_ipv6_slot() != Some(index) {
+        if (!udp && self.tags != [0; 6]) || self.free_ipv6_slot() != Some(index) {
             return Ok(false);
         }
         let flow = Flow {
@@ -158,6 +158,9 @@ impl super::Engine {
         let shift = 16 * (index % 2);
         super::update(0xb0 + 4 * (index / 2), 0x1ff << shift, 1 << (8 + shift)); // exact inside /128
         let mut data = flow.entry(router, port, lan, wan);
+        let intf = u32::from(self.lan_intfs[usize::from(port)]);
+        data[9] |= intf << 28;
+        data[10] |= intf >> 4;
         // Paired IPv6 rows acquire free counters from the high end.
         data[10] |= 1 << 28 | ((meter as u32 & 7) << 29);
         data[11] |= meter as u32 >> 3;
@@ -171,14 +174,28 @@ impl super::Engine {
             }
             let i = usize::from(reverse);
             let (src, sp, dst, dp) = flow.endpoints(reverse);
-            let mut rule =
-                crate::acl::V6Guard::ethernet([port, 4][i], neighbors[i], self.router_macs[i]);
-            // Match bare UDP, a non-expiring hop limit and payload <= 1023.
-            // The ordinary stack handles extension headers, other hop limits and PMTU.
-            rule.route(src, dst, if udp { 17 } else { 6 }, 64, (0, 10));
-            if !udp {
-                rule.tcp_data();
-            }
+            let ingress = [port, 4][i];
+            let mut rule = if self.tags == [0; 6] {
+                let mut rule =
+                    crate::acl::V6Guard::ethernet(ingress, neighbors[i], self.router_macs[i]);
+                rule.route(src, dst, if udp { 17 } else { 6 }, 64, (0, 10));
+                if !udp {
+                    rule.tcp_data();
+                }
+                rule
+            } else {
+                let mut rule =
+                    crate::acl::V6Guard::ingress(ingress, self.router_macs[i], Some(neighbors[i]));
+                rule.addresses(src, dst);
+                rule.match_bits(436, 12, self.tags[usize::from(ingress)].into());
+                // Both sides use a single 802.1Q header. The programmed slices
+                // select outer/inner EtherType, IPv6 payload length and next/hop.
+                rule.slice(0, 0x8100, 0xffff);
+                rule.slice(1, 0x86dd, 0xffff);
+                rule.slice(7, 0, 0xfc00);
+                rule.slice(4, 0x1140, 0xffff);
+                rule
+            };
             rule.ports(sp, dp);
             rule.install(rule_pair + i)?;
         }

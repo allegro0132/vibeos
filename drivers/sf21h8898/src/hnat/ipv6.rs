@@ -120,7 +120,7 @@ impl super::Engine {
         neighbors: [[u8; 6]; 2],
         port: u8,
     ) -> Result<bool, &'static str> {
-        if (!udp && self.tags != [0; 6]) || self.free_ipv6_slot() != Some(index) {
+        if self.free_ipv6_slot() != Some(index) {
             return Ok(false);
         }
         let flow = Flow {
@@ -193,7 +193,10 @@ impl super::Engine {
                 rule.slice(0, 0x8100, 0xffff);
                 rule.slice(1, 0x86dd, 0xffff);
                 rule.slice(7, 0, 0xfc00);
-                rule.slice(4, 0x1140, 0xffff);
+                rule.slice(4, if udp { 0x1140 } else { 0x0640 }, 0xffff);
+                if !udp {
+                    rule.slice(5, 0x5010, 0xfff7);
+                }
                 rule
             };
             rule.ports(sp, dp);

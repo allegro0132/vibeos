@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 use core::{arch::asm, ptr};
 mod encapsulation;
 mod ipv6;
+mod segments;
+pub use segments::{SegmentEngine, SegmentPeer};
 const BASE: usize = 0x11000000;
 const NAT: usize = 0x188000;
 pub(crate) fn read(reg: usize) -> u32 {

@@ -61,13 +61,32 @@ pub(crate) fn clean_dma_source(bytes: &[u8]) {
 }
 // A TLS poll can occupy the CPU for several records while the MAC receives.
 #[cfg(feature = "extended-dma")]
-const COUNT: usize = 1024;
+const COUNT: usize = 4096;
 #[cfg(not(feature = "extended-dma"))]
 const COUNT: usize = 32;
+// Keep TX bounded for the policy-transition drain check.
+const TX_COUNT: usize = if cfg!(feature = "extended-dma") { 1024 } else { COUNT };
 const _: () = assert!(COUNT * 16 <= TX - RX);
 const BUF: usize = 2048;
 const TX_BUF: usize = RX_BUF + COUNT * BUF;
+// Two descriptors per frame. RX includes a spare loan pool; TX
+// uses one buffer per descriptor pair. Never overlap firmware staging.
+const _: () = assert!(TX_BUF + TX_COUNT / 2 * BUF <= 0x25000000);
 const OWN: u32 = 1 << 31;
+// Single polled RX ring. A monotonic ordinal lets the trial diagnostic
+// distinguish already-completed DMA from packets processed after withdrawal.
+use core::sync::atomic::{AtomicU64, Ordering as RxOrder};
+static RX_ORDINAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn rx_ordinal() -> u64 { RX_ORDINAL.load(RxOrder::Relaxed) }
+pub(crate) fn completed_rx_frontier() -> u64 {
+    let mut ordinal = rx_ordinal();
+    for _ in 0..COUNT/2 {
+        let slot = ordinal as usize % (COUNT/2) * 2;
+        if read(RX + 16 * (slot + 1) + 12) & OWN != 0 { break; }
+        ordinal += 1;
+    }
+    ordinal
+}
 const FD_LD: u32 = 3 << 28;
 
 #[repr(align(4096))]
@@ -175,7 +194,7 @@ pub struct Ethernet {
     #[cfg(feature = "extended-dma")]
     audited: [[u64; 3]; 2],
     #[cfg(feature = "extended-dma")]
-    tx_buffers: [Vec<u8>; COUNT / 2],
+    tx_buffers: [Vec<u8>; TX_COUNT / 2],
 }
 impl Ethernet {
     /// # Safety
@@ -243,15 +262,16 @@ impl Ethernet {
         let _ = Console.write_str("initializing DMA rings\r\n");
         #[cfg(feature = "extended-dma")]
         flush_dma_lines(RX_BUF, COUNT * BUF);
+        RX_ORDINAL.store(0, RxOrder::Relaxed);
         for i in (0..COUNT).step_by(2) {
             arm_rx(i, RX_BUF + i / 2 * BUF);
         }
-        for i in 0..COUNT {
+        for i in 0..TX_COUNT {
             descriptor(TX, i, 0, 0, 0);
         }
         write(DMA + 0x3114, TX as u32);
         write(DMA + 0x311c, RX as u32);
-        write(DMA + 0x3130, COUNT as u32 - 1);
+        write(DMA + 0x3130, TX_COUNT as u32 - 1);
         write(DMA + 0x3134, (7 << 24) | COUNT as u32 - 1);
         write(DMA + 0x3124, TX as u32);
         write(DMA + 0x312c, (RX + 16 * COUNT) as u32);
@@ -436,8 +456,10 @@ impl Ethernet {
             inspect(port, Received::View(bytes), verified, meta)
         });
         arm_rx(slot, self.rx_address(slot));
+        RX_ORDINAL.store(rx_ordinal()+1, RxOrder::Relaxed);
         self.rx = (slot + 2) % COUNT;
         self.returned_rx = true;
+        if self.rx % 32 == 0 { self.flush_rx(); }
         result
     }
     pub fn tx_available(&self) -> bool {
@@ -445,8 +467,8 @@ impl Ethernet {
     }
     #[cfg(feature = "extended-dma")]
     pub fn tx_batch_available(&self, packets: usize) -> bool {
-        packets <= COUNT / 2 && (0..packets).all(|n| {
-            let slot = (self.tx + 2 * n) % COUNT;
+        packets <= TX_COUNT / 2 && (0..packets).all(|n| {
+            let slot = (self.tx + 2 * n) % TX_COUNT;
             read(TX + 16 * slot + 12) & OWN == 0 && read(TX + 16 * (slot + 1) + 12) & OWN == 0
         })
     }
@@ -487,7 +509,7 @@ impl Ethernet {
             0,
             OWN | (1 << 30) | (1 << 25),
         );
-        self.tx = (i + 2) % COUNT;
+        self.tx = (i + 2) % TX_COUNT;
         fence();
         write(DMA + 0x3124, (TX + self.tx * 16) as u32);
         self.sent += 1;
@@ -554,7 +576,7 @@ impl Ethernet {
             mss as u32,
             OWN | (1 << 30) | (1 << 26) | (1 << 25),
         );
-        self.tx = (i + 2) % COUNT;
+        self.tx = (i + 2) % TX_COUNT;
         fence();
         write(DMA + 0x3124, (TX + self.tx * 16) as u32);
         self.sent += 1;

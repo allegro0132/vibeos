@@ -302,6 +302,18 @@ pub struct Engine {
     pub host_station: [u8;6],
     pub host_rx: [u64;2],
     host_hint: [u16;512],
+    strict_family: u8,
+    switch_at: u64,
+    demand: (u64,u8),
+    host_peer: [u8;6],
+    strict_until: u64,
+    v6_lan: [Option<([u8;6],u8)>; IPV6_SLOTS],
+    pub direct_packets: [[u64;2];2],
+    pub trace_retire: bool,
+    retired: [Option<(Flow,u64,u64,usize)>;64],
+    retire_cursor: usize,
+    // FIN, RST, SYN, expiry, unknown, already in DMA, max delay (ms).
+    pub rejected_v4: [u64;7],
     pub host_rejected: u64,
     pub v6_hits: u64,
     pub v4_hits: u64,
@@ -575,7 +587,7 @@ impl Engine {
             local_isolated: false,
             host_terminated: false,
             host_v6_until: [0; IPV6_SLOTS],
-            host_station:[0;6], host_rx:[0;2], host_hint:[0;512], host_rejected:0,
+            host_station:[0;6], host_rx:[0;2], host_hint:[0;512], strict_family:0,switch_at:0,demand:(0,0), host_peer:[0;6], strict_until:0, v6_lan:[None;IPV6_SLOTS], direct_packets:[[0;2];2], trace_retire:false, retired:[None;64], retire_cursor:0, rejected_v4:[0;7], host_rejected:0,
             v6_hits: 0, v4_hits: 0, v6_probe: None, v6_fault: false,
             installed: 0,
             visits: 0,
@@ -597,6 +609,19 @@ impl Engine {
         static EPOCH:AtomicU32=AtomicU32::new(1);
         let epoch=EPOCH.fetch_add(1,Ordering::Relaxed).to_be_bytes();
         self.host_station=[2,0x52,epoch[0],epoch[1],epoch[2],epoch[3]];
+        self.host_peer = peer;
+        self.host_guard(peer)?;
+        se_table(1, 6, &[(1 << 19) | (2 << 17) | (1 << 15) | (6 << 10)])?;
+        write(8, source); // SNAT classifier must match the WAN socket source.
+        // Interface 1 inserts PPP IPv4. Reserve interface 7 for PPP IPv6.
+        let value = (7u64 << 61) | (mac_num(self.router_macs[1]) << 12);
+        se_table(9, 7, &[value as u32, (value >> 32) as u32, 0, 0])?;
+        se_table(16, 7, &[0x57, 0x11000000 | u32::from(self.session.unwrap())])?;
+        self.v6_ready = true;
+        self.host_terminated = true;
+        Ok(())
+    }
+    fn host_guard(&self, peer:[u8;6]) -> Result<(), &'static str> {
         crate::acl::encapsulated(0x2f, [12,14,16,18,20,22,24,26])?;
         // Both lengths must agree before the PPP header is stripped.
         // Unmatched sizes take the ordinary software decapsulation path.
@@ -621,16 +646,66 @@ impl Engine {
             }
         }
         Self::ports(0,true)?; // MAC4 only
-        se_table(1, 6, &[(1 << 19) | (2 << 17) | (1 << 15) | (6 << 10)])?;
-        write(8, source); // SNAT classifier must match the WAN socket source.
-        // Interface 1 inserts PPP IPv4. Reserve interface 7 for PPP IPv6.
-        let value = (7u64 << 61) | (mac_num(self.router_macs[1]) << 12);
-        se_table(9, 7, &[value as u32, (value >> 32) as u32, 0, 0])?;
-        se_table(16, 7, &[0x57, 0x11000000 | u32::from(self.session.unwrap())])?;
-        self.v6_ready = true;
-        self.host_terminated = true;
         Ok(())
     }
+
+    // Eight shared wire extractors. Never enable the general CPU guard
+    // with a physical return row present. Other families miss to software.
+    fn strict_guard(&mut self, family:u8, now:u64, until:u64) -> Result<bool,&'static str> {
+        if !self.host_terminated || self.mtu < 1280 {return Ok(false);}
+        if self.strict_family == family {
+            self.strict_until=self.strict_until.max(until);
+            return Ok(true);
+        }
+        if self.strict_family != 0 {
+            // Bound classifier churn. Prefer a sustained burst over idle
+            // rows of the other family, withdrawing them before switching.
+            if now<self.switch_at {return Ok(false);}
+            if now.saturating_sub(self.demand.0)>100 { self.demand=(now,0); }
+            self.demand.1+=1;
+            if self.demand.1<16 {return Ok(false);}
+            Self::ports(0x2f,false)?;
+            for i in 0..IPV6_SLOTS {
+                if self.v6_lan[i].is_some() {self.remove_ipv6(i)?;}
+            }
+            for i in 0..self.entries.len() {
+                if let Some(b)=self.entries[i].as_ref().filter(|b|b.inside_port!=6) {
+                    let f=b.flow;
+                    self.retire_tcp(false,f.inside,f.sport,f.remote,f.dport)?;
+                }
+            }
+        }
+        self.demand=(now,0);
+        self.switch_at=now.saturating_add(750);
+        Self::ports(0x2f,false)?;
+        let v6=family==6;
+        crate::acl::encapsulated(0x2f,[12,14,16,18,20,22,if v6{26}else{24},if v6{74}else{54}])?;
+        for (i,n) in [self.mtu.min(1492),1480,1460,1440,1400,1280,576].into_iter().enumerate(){
+            if n>self.mtu {continue;}
+            let mut g=crate::acl::V6Guard::ingress(4,self.router_macs[1],Some(self.host_peer));
+            g.match_bits(436,12,0);
+            g.match_bits(29,2,0);
+            for (slot,val) in [0x8864,0x1100,self.session.unwrap(),n+2,if v6{0x57}else{0x21}].into_iter().enumerate(){
+                g.slice(slot,val,0xffff);
+            }
+            g.slice(5,if v6{0x6000}else{0x4500},if v6{0xf000}else{0xff00});
+            g.slice(6,if v6{n-40}else{n},0xffff);
+            g.slice(7,0x5010,0xfff7); // no options, reserved bits or control flags
+            g.install(i+1)?;
+        }
+        Self::ports(0,true)?;
+        self.strict_family=family;
+        self.strict_until=until;
+        Ok(true)
+    }
+
+    pub fn install_direct4(&mut self, flow:Flow, mac:[u8;6], port:u8, now:u64, until:u64)
+        -> Result<bool,&'static str> {
+        if port>=4 || flow.udp || flow.dport!=443 || until<=now || until-now>1000
+            || !self.strict_guard(4,now,until)? {return Ok(false);}
+        self.install_inner(flow,mac,port,self.host_peer,until,||true,true)
+    }
+
     fn ports(lan_mask: u8, fast: bool) -> Result<(), &'static str> {
         for p in (0..6u16).filter(|p| (lan_mask | (1 << 4)) & (1 << p) != 0) {
             se_table(
@@ -677,6 +752,13 @@ impl Engine {
                 *route = None;
             }
         }
+        if self.strict_family!=0 && now>=self.strict_until
+            && self.v6_lan.iter().all(Option::is_none)
+            && self.entries.iter().flatten().all(|b|b.inside_port==6) {
+            Self::ports(0x2f,false)?;
+            self.host_guard(self.host_peer)?;
+            self.strict_family=0;
+        }
         if now < self.next_binding_expiry {
             return Ok(());
         }
@@ -686,6 +768,10 @@ impl Engine {
                 if now < entry.expires {
                     self.next_binding_expiry = self.next_binding_expiry.min(entry.expires);
                     continue;
+                }
+                if self.trace_retire && entry.inside_port == 6 {
+                    self.retired[self.retire_cursor] = Some((entry.flow, now, crate::ethernet::completed_rx_frontier(), 3));
+                    self.retire_cursor = (self.retire_cursor + 1) % 64;
                 }
                 let (bank, row, _) = ipv4_location(i);
                 table(bank, row, &[0; 6])?;
@@ -744,7 +830,11 @@ impl Engine {
         until: u64,
         authorize: impl FnOnce() -> bool,
     ) -> Result<bool, &'static str> {
-        if self.host_terminated && (inside_port != 6 || flow.udp || flow.inside != flow.outside
+        self.install_inner(flow,inside,inside_port,remote,until,authorize,false)
+    }
+    fn install_inner(&mut self,flow:Flow,inside:[u8;6],inside_port:u8,remote:[u8;6],
+        until:u64,authorize:impl FnOnce()->bool,direct:bool) -> Result<bool,&'static str> {
+        if self.host_terminated && !direct && (inside_port != 6 || flow.udp || flow.inside != flow.outside
             || flow.sport != flow.mapped) { return Ok(false); }
         if let Some(binding) = self.entries.iter_mut().flatten().find(|b| b.flow == flow) {
             if binding.inside_port == 6 && inside_port == 6 && authorize() {
@@ -752,6 +842,10 @@ impl Engine {
             }
             return Ok(false);
         }
+        // An identity (host) row and a physical DNAT row must never
+        // compete for the same reverse key, including ACKs with SACK.
+        if self.host_terminated && self.entries.iter().flatten()
+            .any(|b| b.flow.key(true)==flow.key(true)) {return Ok(false);}
         let slot = self
             .entries
             .iter()
@@ -1026,6 +1120,26 @@ impl Engine {
         }
         Ok(())
     }
+    pub fn trace_control(&mut self, flow: Flow, flags:u8, now:u64) {
+        if !self.trace_retire || !self.host_live(flow, now) { return; }
+        let reason = if flags & 4 != 0 {1} else if flags & 2 != 0 {2} else {0};
+        self.retired[self.retire_cursor] = Some((flow, now, crate::ethernet::completed_rx_frontier(), reason));
+        self.retire_cursor = (self.retire_cursor + 1) % 64;
+    }
+    pub fn trace_miss(&mut self, flow: Flow, now:u64) {
+        if !self.trace_retire { return; }
+        for i in 1..=64 {
+            if let Some((f,t,frontier,reason)) = self.retired[(self.retire_cursor+64-i)%64] {
+                if f == flow && now.saturating_sub(t) < 5000 {
+                    self.rejected_v4[reason] += 1;
+                    self.rejected_v4[5] += u64::from(crate::ethernet::rx_ordinal() <= frontier);
+                    self.rejected_v4[6] = self.rejected_v4[6].max(now.saturating_sub(t));
+                    return;
+                }
+            }
+        }
+        self.rejected_v4[4] += 1;
+    }
     pub fn retire_tcp(
         &mut self,
         reverse: bool,
@@ -1061,6 +1175,9 @@ impl Engine {
             if pair.is_some() {
                 let before = self.v6_meter[index].packets;
                 self.v6_meter[index].collect(METER_COUNT - 1 - index);
+                if self.v6_lan[index].is_some() {
+                    for j in 0..2 {self.direct_packets[1][j]+=self.v6_meter[index].packets[j]-before[j];}
+                }
                 for (a,b) in self.v6_meter[index].packets.iter().zip(before) { self.v6_hits += a-b; }
             }
         }
@@ -1068,6 +1185,9 @@ impl Engine {
             if let Some(binding) = binding.as_mut().filter(|b| b.metered) {
                 let before = binding.meter.packets;
                 binding.meter.collect(slot);
+                if self.host_terminated && binding.inside_port!=6 {
+                    for j in 0..2 {self.direct_packets[0][j]+=binding.meter.packets[j]-before[j];}
+                }
                 for (a,b) in binding.meter.packets.iter().zip(before) { self.v4_hits += a-b; }
             }
         }

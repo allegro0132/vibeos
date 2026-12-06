@@ -97,12 +97,31 @@ pub(super) fn probe() -> Result<(), &'static str> {
 }
 
 impl super::Engine {
+    /// Called only on validated native TCP egress. Control packets travel
+    /// in software and invalidate both lookup directions before tuple reuse.
+    pub fn retire_host_v6(&mut self, f: &[u8], reverse: bool) -> Result<(), &'static str> {
+        if !self.host_terminated || f.len() < 74 || f[12..14] != [0x86,0xdd]
+            || f[20] != 6 || f[67] & 7 == 0 { return Ok(()); }
+        let (a,b,sp,dp) = if reverse { (38,22,56,54) } else { (22,38,54,56) };
+        let flow = Flow { inside: f[a..a+16].try_into().unwrap(),
+            remote: f[b..b+16].try_into().unwrap(),
+            sport: u16::from_be_bytes([f[sp],f[sp+1]]),
+            dport: u16::from_be_bytes([f[dp],f[dp+1]]), udp:false };
+        if let Some(i) = self.v6_pair.iter().position(|p| *p == Some(flow)) {
+            self.remove_ipv6(i)?;
+        }
+        Ok(())
+    }
     pub fn host_v6_return(&self, inside:[u8;16], remote:[u8;16], sport:u16, dport:u16, now:u64)->bool {
         let flow=Flow{inside,remote,sport,dport,udp:false};
-        self.v6_pair.iter().enumerate().any(|(i,p)| *p==Some(flow) && now<self.host_v6_until[i])
+        self.v6_pair.iter().enumerate().any(|(i,p)| *p==Some(flow) && self.v6_lan[i].is_none() && now<self.host_v6_until[i])
     }
     /// The return path terminates at CPU port 6.
     pub fn host_ipv6(&mut self, f:&[u8], peer:[u8;6], now:u64) -> Result<bool,&'static str> {
+        self.host_ipv6_target(f,peer,now,None)
+    }
+    pub fn host_ipv6_target(&mut self, f:&[u8], peer:[u8;6], now:u64,
+        target:Option<([u8;6],u8,u64)>) -> Result<bool,&'static str> {
         if !self.host_terminated || f.len()<74 || f[12..14]!=[0x86,0xdd] || f[14]>>4!=6
             || f[20]!=6 || f[21]<=1 || f[21]==255 || f[67]&!8!=16
             || f[66]>>4<5 || 54+usize::from(f[66]>>4)*4>f.len()
@@ -110,10 +129,20 @@ impl super::Engine {
             || f.len()>usize::from(self.mtu)+14 {return Ok(false);}
         let flow=Flow { inside:f[22..38].try_into().unwrap(), remote:f[38..54].try_into().unwrap(),
             sport:u16::from_be_bytes([f[54],f[55]]), dport:u16::from_be_bytes([f[56],f[57]]), udp:false };
+        let target = match target {
+            Some((_,p,t)) if p<4 && self.lan_mask&(1<<p)!=0 && flow.dport==443
+                && t>now && t-now<=1000 && self.strict_guard(6,now,t)? => target,
+            _ => None,
+        };
         for i in 0..super::IPV6_SLOTS {
-            if self.v6_pair[i]==Some(flow) {
-                self.host_v6_until[i]=now+5000;
-                return Ok(true);
+            if self.v6_pair[i]==Some(flow) && now < self.host_v6_until[i] {
+                if self.v6_lan[i].is_some() {
+                    if self.v6_lan[i]==target.map(|(m,p,_)|(m,p)) {return Ok(true);}
+                    self.remove_ipv6(i)?;
+                } else if target.is_none() || self.strict_family==4 {
+                    self.host_v6_until[i]=now+5000;
+                    return Ok(true);
+                } else { self.remove_ipv6(i)?; }
             }
             if self.host_v6_until[i]<=now && self.v6_pair[i].is_some() {
                 self.collect_meters(now);
@@ -122,7 +151,13 @@ impl super::Engine {
         }
         let Some(i)=self.free_ipv6_slot() else{return Ok(false);};
         if table(0,flow.hash(true),&[])?!=0 || table(2,flow.hash(false),&[])?!=0 {return Ok(false);}
-        let lan=self.station(self.host_station,6)?;
+        let (mac,port,deadline) = match target {
+            Some((mac,port,until)) if port<4 && self.lan_mask & (1<<port)!=0
+                && flow.dport==443 && until>now && until-now<=1000
+                && self.strict_family==6 => (mac,port,until),
+            _ => (self.host_station,6,now+5000)
+        };
+        let lan=self.station(mac,port)?;
         let wan=self.station(peer,4)?;
         let row=super::IPV6_ROW-i as u16;
         let meter=super::METER_COUNT-1-i;
@@ -131,18 +166,19 @@ impl super::Engine {
         for (j,w) in words(flow.inside).into_iter().enumerate() {write(0x30+i*16+4*j,w);}
         let shift=16*(i%2);
         super::update(0xb0+4*(i/2),0x1ff<<shift,1<<(8+shift));
-        let mut data=flow.entry(router,6,lan,wan);
+        let mut data=flow.entry(router,port,lan,wan);
         data[9] |= 7<<22;
         data[10] |= 1<<28 | ((meter as u32 & 7)<<29);
         data[11] |= meter as u32 >> 3;
         super::Meter::default().collect(meter);
         self.v6_pair[i]=Some(flow);
+        self.v6_lan[i]=(port!=6).then_some((mac,port));
         self.v6_meter[i]=super::Meter::default();
         table(6,row,&data)?;
         table(2,flow.hash(false),&[u32::from(row)])?;
         table(0,flow.hash(true),&[u32::from(row)])?;
         if flow.lookup(true)?!=Some(2*u32::from(row)) || flow.lookup(false)?!=Some(2*u32::from(row)){return Err("IPv6 host lookup");}
-        self.host_v6_until[i]=now+5000;
+        self.host_v6_until[i]=deadline;
         self.installed+=1;
         Ok(true)
     }
@@ -270,6 +306,16 @@ impl super::Engine {
         let Some(flow) = self.v6_pair[index].take() else {
             return Ok(());
         };
+        // The regular sampler runs every 100 ms. Short-lived rows can
+        // otherwise disappear before the watchdog observes even one hit.
+        let before = self.v6_meter[index].packets;
+        self.v6_meter[index].collect(super::METER_COUNT - 1 - index);
+        for j in 0..2 {
+            let delta = self.v6_meter[index].packets[j] - before[j];
+            self.v6_hits += delta;
+            if self.v6_lan[index].is_some() {self.direct_packets[1][j] += delta;}
+        }
+        self.v6_lan[index]=None;
         let first = self.ipv6_rules[index]
             .take()
             .map_or(6 + 2 * index, |i| 1 + 2 * i);

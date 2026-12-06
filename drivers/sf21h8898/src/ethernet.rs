@@ -168,6 +168,8 @@ pub struct Ethernet {
     pub audit_rx: bool,
     #[cfg(feature = "extended-dma")]
     rx_ipc: [bool; 2],
+    #[cfg(feature="extended-dma")]
+    loan_tcp: bool,
     #[cfg(feature = "extended-dma")]
     verified_rx: [u64; 2],
     #[cfg(feature = "extended-dma")]
@@ -316,6 +318,8 @@ impl Ethernet {
             audit_rx: false,
             #[cfg(feature = "extended-dma")]
             rx_ipc: [false; 2],
+            #[cfg(feature="extended-dma")]
+            loan_tcp: false,
             #[cfg(feature = "extended-dma")]
             verified_rx: [0; 2],
             #[cfg(feature = "extended-dma")]
@@ -348,6 +352,11 @@ impl Ethernet {
         })
     }
     #[cfg(feature = "extended-dma")]
+    pub fn loan_tcp_frames(&mut self) {
+        self.buffers.enabled = true;
+        self.loan_tcp = true;
+    }
+    #[cfg(feature="extended-dma")]
     pub fn set_rx_loan(&mut self, on: bool) { self.buffers.enabled = on; }
     #[cfg(feature = "extended-dma")]
     pub fn loan_stats(&self, side: usize) -> (u64, u64) { self.buffers.stats[side] }
@@ -397,7 +406,8 @@ impl Ethernet {
             #[cfg(all(feature = "extended-dma", not(feature = "local-offload")))]
             let translated = false;
             #[cfg(feature = "extended-dma")]
-            let eligible = match port {
+            let eligible = (self.loan_tcp && size>=54 && bytes[12..15]==[8,0,0x45] && bytes[23]==6)
+                || match port {
                 4 => verified || translated,
                 #[cfg(feature = "local-offload")]
                 5 => self.buffers.lan_enabled && verified,
@@ -411,7 +421,7 @@ impl Ethernet {
             let minimum = 128;
             #[cfg(feature = "extended-dma")]
             if self.buffers.enabled && eligible && (minimum..=1514).contains(&size) {
-                if let Some(loan) = unsafe { self.buffers.detach(slot, size, usize::from(port - 4)) } {
+                if let Some(loan) = unsafe { self.buffers.detach(slot, size, usize::from(port != 4)) } {
                     return inspect(port, Received::Loan(loan), verified, meta);
                 }
             }
@@ -425,7 +435,7 @@ impl Ethernet {
     pub fn tx_available(&self) -> bool {
         read(TX + 16 * self.tx + 12) & OWN == 0 && read(TX + 16 * (self.tx + 1) + 12) & OWN == 0
     }
-    #[cfg(feature = "local-offload")]
+    #[cfg(feature = "extended-dma")]
     pub fn tx_batch_available(&self, packets: usize) -> bool {
         packets <= COUNT / 2 && (0..packets).all(|n| {
             let slot = (self.tx + 2 * n) % COUNT;
@@ -478,10 +488,10 @@ impl Ethernet {
     #[cfg(feature = "extended-dma")]
     pub fn send_packet(&mut self, port: u8, packet: &mut vibeos_net_protocol::tx_packet::Packet) -> bool {
         let Some(mss) = packet.mss else {
-            let checksum = matches!(port, 4 | 5)
+            let checksum = port < 6
                 && vibeos_net_protocol::packet_accel::tcp_checksum_field(packet).is_some();
             let sent = self.send_frame(port, packet, if checksum { 3 << 16 } else { 0 });
-            if sent && checksum { self.checksum_tx[usize::from(port - 4)] += 1; }
+            if sent && checksum { self.checksum_tx[usize::from(port != 4)] += 1; }
             return sent;
         };
         self.send_tso(port, packet, mss, (1 << 16) | (u32::from(port) << 8) | 6)
@@ -496,7 +506,7 @@ impl Ethernet {
         // Each validated aggregate fits one 16 KiB slot. Buffer 1 supplies
         // Ethernet/IP/TCP headers, buffer 2 the contiguous payload (14-bit B2L).
         let (header, tcp) = tso_headers(packet).expect("invalid stack GSO headers");
-        assert!(matches!(port, 4 | 5) && packet.len() <= MAX_BYTES && mss != 0);
+        assert!(port < 6 && packet.len() <= MAX_BYTES && mss != 0);
         let payload = packet.len() - header;
         let segments = payload.div_ceil(usize::from(mss));
         // The driver paces aggregate submissions. Ordinary ACKs use the
@@ -540,7 +550,7 @@ impl Ethernet {
         fence();
         write(DMA + 0x3124, (TX + self.tx * 16) as u32);
         self.sent += 1;
-        let counter = &mut self.tso[usize::from(port - 4)];
+        let counter = &mut self.tso[usize::from(port != 4)];
         counter.0 += 1;
         counter.1 += segments as u64;
         #[cfg(feature = "local-offload")]

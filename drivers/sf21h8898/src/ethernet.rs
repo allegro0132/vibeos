@@ -386,9 +386,9 @@ impl Ethernet {
         let port = (desc0 & 0x3f) as u8;
         let valid = status & (OWN | FD_LD | 1 << 15) == FD_LD && (14..=BUF).contains(&size);
         let result = valid.then(|| {
-            #[cfg(feature = "local-offload")]
+            #[cfg(any(feature="local-offload",feature="host-tx"))]
             let meta = [desc0, read(RX + 16 * (slot + 1)), read(RX + 16 * (slot + 1) + 4)];
-            #[cfg(not(feature = "local-offload"))]
+            #[cfg(not(any(feature="local-offload",feature="host-tx")))]
             let meta = [0; 3];
             let addr = self.rx_address(slot);
             #[cfg(feature = "extended-dma")]

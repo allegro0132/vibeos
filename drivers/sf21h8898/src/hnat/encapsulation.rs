@@ -189,6 +189,7 @@ impl Engine {
         peer: [u8; 6],
         udp: bool,
     ) -> Result<bool, &'static str> {
+        if self.host_terminated {return Ok(false);}
         if !self.multiple_lans() && self.tags == [0; 6] {
             self.ppp_guard(length, id, peer, udp)?;
             return Ok(self.lengths.contains(&Some((length, udp))));

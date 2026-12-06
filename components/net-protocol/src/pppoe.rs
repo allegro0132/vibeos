@@ -1122,6 +1122,15 @@ impl Wire {
 
     /// Use bytes already occupied by PPPoE to present the packet to the
     /// router's Ethernet-facing IPv4 or IPv6 path.
+    /// Apply the same SYN limit after hardware removed the session header.
+    pub fn clamp_decoded_mss(self, ip:&mut [u8]) {
+        match ip.first().map(|b| b >> 4) {
+            Some(4) if ip.len()>=20 => clamp_mss(ip, IPV4, self.mtu),
+            Some(6) if ip.len()>=40 => clamp_mss(ip, IPV6, self.mtu),
+            _ => (),
+        }
+    }
+
     fn decapsulate_ip(self, frame: &mut [u8], protocol: u16) -> Option<(usize, usize)> {
         let ip = self.session_datagram(frame, protocol)?;
         let (total, kind) = match protocol {

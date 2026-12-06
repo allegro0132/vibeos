@@ -297,8 +297,12 @@ struct Binding {
     inside_port: u8,
 }
 pub struct Engine {
-    host_tx_only: bool,
+    host_terminated: bool,
     host_v6_until: [u64; IPV6_SLOTS],
+    pub host_station: [u8;6],
+    pub host_rx: [u64;2],
+    host_hint: [u16;512],
+    pub host_rejected: u64,
     pub v6_hits: u64,
     pub v4_hits: u64,
     pub v6_probe: Option<(u64,u64)>,
@@ -569,25 +573,54 @@ impl Engine {
             lengths: [None; 7],
             #[cfg(feature = "local-offload")]
             local_isolated: false,
-            host_tx_only: false,
+            host_terminated: false,
             host_v6_until: [0; IPV6_SLOTS],
+            host_station:[0;6], host_rx:[0;2], host_hint:[0;512], host_rejected:0,
             v6_hits: 0, v4_hits: 0, v6_probe: None, v6_fault: false,
             installed: 0,
             visits: 0,
         })
     }
-    pub fn host_tx_only(&self) -> bool { self.host_tx_only }
+    pub fn host_terminated(&self) -> bool { self.host_terminated }
 
-    /// Use only host-originated lookup. Physical ports stay on the CPU path,
-    /// and no reverse hash is published. Never mix this with inline routing.
+    /// Host-terminated PPP. Only MAC4 and the CPU may look up rows.
+    /// All reverse bindings target the CPU, never a physical LAN.
     #[cfg(any(feature = "local-offload", feature = "host-tx"))]
-    pub fn enable_host_tx(&mut self, source:u32) -> Result<(), &'static str> {
+    pub fn enable_host_ppp(&mut self, source:u32, peer:[u8;6]) -> Result<(), &'static str> {
         if self.session.is_none() || self.tags != [0; 6] || self.installed != 0 {
             return Err("host TX requires a fresh untagged PPP session");
         }
         Self::ports(0x2f, false)?;
-        let (offsets, _) = Self::ppp_offsets(self.tags, self.lan_mask);
-        crate::acl::encapsulated(0x2f, offsets)?;
+        // Rotate the destination MAC across resets of the table so delayed
+        // DMA descriptors cannot acquire authority in a new session.
+        use core::sync::atomic::{AtomicU32,Ordering};
+        static EPOCH:AtomicU32=AtomicU32::new(1);
+        let epoch=EPOCH.fetch_add(1,Ordering::Relaxed).to_be_bytes();
+        self.host_station=[2,0x52,epoch[0],epoch[1],epoch[2],epoch[3]];
+        crate::acl::encapsulated(0x2f, [12,14,16,18,20,22,24,26])?;
+        // Both lengths must agree before the PPP header is stripped.
+        // Unmatched sizes take the ordinary software decapsulation path.
+        for family in 0..2 {
+            let min=40+20*family as u16;
+            for (i,n) in [self.mtu.min(1492),self.mtu.min(1492)-12,1460,1440,1400,min,min+12].into_iter().enumerate() {
+                if n>self.mtu {continue;}
+                let mut g=crate::acl::V6Guard::ingress(4,self.router_macs[1],Some(peer));
+                g.match_bits(436,12,0);
+                g.match_bits(29,2,0); // parsed TCP
+                for (slot,val) in [0x8864,0x1100,self.session.unwrap(),n+2,if family==0 {0x21} else {0x57}].into_iter().enumerate() {
+                    g.slice(slot,val,0xffff);
+                }
+                if family==0 {
+                    g.slice(5,0x4500,0xff00);
+                    g.slice(6,n,0xffff);
+                } else {
+                    g.slice(5,0x6000,0xf000);
+                    g.slice(7,n-40,0xffff);
+                }
+                g.install(1+7*family+i)?;
+            }
+        }
+        Self::ports(0,true)?; // MAC4 only
         se_table(1, 6, &[(1 << 19) | (2 << 17) | (1 << 15) | (6 << 10)])?;
         write(8, source); // SNAT classifier must match the WAN socket source.
         // Interface 1 inserts PPP IPv4. Reserve interface 7 for PPP IPv6.
@@ -595,7 +628,7 @@ impl Engine {
         se_table(9, 7, &[value as u32, (value >> 32) as u32, 0, 0])?;
         se_table(16, 7, &[0x57, 0x11000000 | u32::from(self.session.unwrap())])?;
         self.v6_ready = true;
-        self.host_tx_only = true;
+        self.host_terminated = true;
         Ok(())
     }
     fn ports(lan_mask: u8, fast: bool) -> Result<(), &'static str> {
@@ -628,6 +661,16 @@ impl Engine {
         Ok(())
     }
     pub fn expire(&mut self, now: u64) -> Result<(), &'static str> {
+        // Remove idle reverse hashes even when no more IPv6 TX arrives.
+        // Otherwise the first packet after idle would hit an expired row.
+        if self.host_terminated {
+            for i in 0..IPV6_SLOTS {
+                if self.v6_pair[i].is_some() && now >= self.host_v6_until[i] {
+                    self.collect_meters(now);
+                    self.remove_ipv6(i)?;
+                }
+            }
+        }
         for (i, route) in self.routes.iter_mut().enumerate() {
             if route.is_some_and(|(_, until)| now >= until) {
                 route_write(i, 0, 0)?;
@@ -701,7 +744,7 @@ impl Engine {
         until: u64,
         authorize: impl FnOnce() -> bool,
     ) -> Result<bool, &'static str> {
-        if self.host_tx_only && (inside_port != 6 || flow.udp || flow.inside != flow.outside
+        if self.host_terminated && (inside_port != 6 || flow.udp || flow.inside != flow.outside
             || flow.sport != flow.mapped) { return Ok(false); }
         if let Some(binding) = self.entries.iter_mut().flatten().find(|b| b.flow == flow) {
             if binding.inside_port == 6 && inside_port == 6 && authorize() {
@@ -724,13 +767,13 @@ impl Engine {
         let Some(snat) = HashPosition::free(flow, false)? else {
             return Ok(false);
         };
-        let Some(dnat) = (if self.host_tx_only { Some(snat) } else { HashPosition::free(flow, true)? }) else {
+        let Some(dnat) = HashPosition::free(flow, true)? else {
             return Ok(false);
         };
         if inside_port != 6 && (inside_port > 5 || self.lan_mask & (1 << inside_port) == 0) {
             return Ok(false);
         }
-        if inside_port == 6 && !self.host_tx_only && (self.lan_mask != 1 << 5 || self.tags != [0; 6]) {
+        if inside_port == 6 && !self.host_terminated && (self.lan_mask != 1 << 5 || self.tags != [0; 6]) {
             return Ok(false);
         }
         let pri = self.station(inside, inside_port)?;
@@ -770,7 +813,7 @@ impl Engine {
             self.station_rules[i] = Some((inside, inside_port, flow.inside));
         }
         #[cfg(feature = "local-offload")]
-        if inside_port == 6 && !self.host_tx_only && !self.local_isolated {
+        if inside_port == 6 && !self.host_terminated && !self.local_isolated {
             crate::acl::Guard::isolate_local_sockets(true)?;
             self.local_isolated = true;
         }
@@ -799,9 +842,9 @@ impl Engine {
         }
         table(bank, index, &data)?;
         snat.set(index)?;
-        if !self.host_tx_only { dnat.set(index)?; }
+        dnat.set(index)?;
         if flow.lookup(false)? != Some(identity as u32)
-            || (!self.host_tx_only && flow.lookup(true)? != Some(identity as u32))
+            || flow.lookup(true)? != Some(identity as u32)
         {
             return Err("live flow lookup");
         }
@@ -819,7 +862,7 @@ impl Engine {
         });
         self.next_binding_expiry = self.next_binding_expiry.min(until);
         self.installed += 1;
-        if !self.host_tx_only { Self::ports(self.lan_mask, true)?; }
+        if !self.host_terminated { Self::ports(self.lan_mask, true)?; }
         Ok(true)
     }
     #[cfg(feature = "local-offload")]
@@ -886,7 +929,7 @@ impl Engine {
         out: usize,
         until: u64,
     ) -> Result<(), &'static str> {
-        if self.host_tx_only { return Err("host TX only"); }
+        if self.host_terminated { return Err("host PPP only"); }
         if self.routes.iter().flatten().any(|&(addr, _)| addr == ip) {
             return Ok(());
         }
@@ -916,7 +959,7 @@ impl Engine {
         peer: [u8; 6],
         udp: bool,
     ) -> Result<(), &'static str> {
-        if self.host_tx_only { return Err("host TX only"); }
+        if self.host_terminated { return Err("host PPP only"); }
         if self.lengths.contains(&Some((length, udp))) {
             return Ok(());
         }
@@ -1029,6 +1072,19 @@ impl Engine {
             }
         }
     }
+    /// A port hint is never a permit. Compare both endpoints, host port and
+    /// deadline against the current row, including after slot reuse.
+    pub fn host_live(&mut self, flow:Flow, now:u64)->bool {
+        let hint=&mut self.host_hint[usize::from(flow.sport)%512];
+        let live=|entry:&Option<Binding>| entry.as_ref().is_some_and(|b|
+            b.inside_port==6 && b.flow==flow && now<b.expires);
+        if self.entries.get(usize::from(*hint)).is_some_and(live) {return true;}
+        if let Some(slot)=self.entries.iter().position(live) {
+            *hint=slot as u16;
+            return true;
+        }
+        false
+    }
     pub fn binding(&self, flow: Flow, now: u64) -> Option<(usize, Option<Meter>)> {
         self.entries.iter().enumerate().find_map(|(slot, binding)| {
             let binding = binding.as_ref()?;
@@ -1061,7 +1117,7 @@ fn route_write(slot: usize, key: u128, mask: u128) -> Result<(), &'static str> {
     }
     Ok(())
 }
-#[cfg(feature = "local-offload")]
+#[cfg(any(feature="local-offload",feature="host-tx"))]
 pub fn translated_return(meta: [u32; 3]) -> bool {
     // Original ingress MAC4, destination host port 6, tunnel present and
     // normal delivery (up_reason zero). TNP does not attest to an L4 checksum.

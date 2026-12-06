@@ -5,6 +5,7 @@ edition = "2021"
 
 [features]
 host-tx = []
+rx-audit = []
 wrap-memcpy = ["extended-dma"]
 extended-dma = ["vibeos-net-protocol/packet-offload"]
 local-offload = ["extended-dma"]

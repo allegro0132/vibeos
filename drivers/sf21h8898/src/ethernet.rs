@@ -371,6 +371,14 @@ impl Ethernet {
         #[cfg(not(feature = "extended-dma"))]
         { RX_BUF + slot / 2 * BUF }
     }
+    /// Snapshot the next completed RX pair during isolated loopback only.
+    #[cfg(feature="rx-audit")]
+    pub fn audit_descriptor(&self)->Option<[u32;8]> {
+        let base=RX+16*self.rx;
+        if read(base+28)&OWN!=0 {return None;}
+        fence();
+        Some(core::array::from_fn(|i|read(base+4*i)))
+    }
     pub fn receive_frame<R>(&mut self, inspect: impl FnOnce(u8, Received<'_>, bool) -> R) -> Option<R> {
         self.receive_inspected(|port, frame, verified, _| inspect(port, frame, verified))
     }

@@ -451,7 +451,7 @@ impl Ethernet {
         }
         self.submit_frame((7 << 17) | (1 << 16) | (u32::from(port) << 8) | 6, bytes, cic)
     }
-    #[cfg(feature = "local-offload")]
+    #[cfg(any(feature = "local-offload", feature = "host-tx"))]
     pub fn send_to_pipeline(&mut self, bytes: &[u8]) -> bool {
         // Vendor slow-mode descriptor, IVPORT = host, no forced physical egress.
         self.submit_frame((6 << 8) | 6, bytes, 0)

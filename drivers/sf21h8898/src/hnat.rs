@@ -297,6 +297,12 @@ struct Binding {
     inside_port: u8,
 }
 pub struct Engine {
+    host_tx_only: bool,
+    host_v6_until: [u64; IPV6_SLOTS],
+    pub v6_hits: u64,
+    pub v4_hits: u64,
+    pub v6_probe: Option<(u64,u64)>,
+    pub v6_fault: bool,
     entries: Vec<Option<Binding>>,
     next_sample: u64,
     next_binding_expiry: u64,
@@ -563,9 +569,34 @@ impl Engine {
             lengths: [None; 7],
             #[cfg(feature = "local-offload")]
             local_isolated: false,
+            host_tx_only: false,
+            host_v6_until: [0; IPV6_SLOTS],
+            v6_hits: 0, v4_hits: 0, v6_probe: None, v6_fault: false,
             installed: 0,
             visits: 0,
         })
+    }
+    pub fn host_tx_only(&self) -> bool { self.host_tx_only }
+
+    /// Use only host-originated lookup. Physical ports stay on the CPU path,
+    /// and no reverse hash is published. Never mix this with inline routing.
+    #[cfg(any(feature = "local-offload", feature = "host-tx"))]
+    pub fn enable_host_tx(&mut self, source:u32) -> Result<(), &'static str> {
+        if self.session.is_none() || self.tags != [0; 6] || self.installed != 0 {
+            return Err("host TX requires a fresh untagged PPP session");
+        }
+        Self::ports(0x2f, false)?;
+        let (offsets, _) = Self::ppp_offsets(self.tags, self.lan_mask);
+        crate::acl::encapsulated(0x2f, offsets)?;
+        se_table(1, 6, &[(1 << 19) | (2 << 17) | (1 << 15) | (6 << 10)])?;
+        write(8, source); // SNAT classifier must match the WAN socket source.
+        // Interface 1 inserts PPP IPv4. Reserve interface 7 for PPP IPv6.
+        let value = (7u64 << 61) | (mac_num(self.router_macs[1]) << 12);
+        se_table(9, 7, &[value as u32, (value >> 32) as u32, 0, 0])?;
+        se_table(16, 7, &[0x57, 0x11000000 | u32::from(self.session.unwrap())])?;
+        self.v6_ready = true;
+        self.host_tx_only = true;
+        Ok(())
     }
     fn ports(lan_mask: u8, fast: bool) -> Result<(), &'static str> {
         for p in (0..6u16).filter(|p| (lan_mask | (1 << 4)) & (1 << p) != 0) {
@@ -586,7 +617,7 @@ impl Engine {
         for index in 0..IPV6_SLOTS {
             self.remove_ipv6(index)?;
         }
-        #[cfg(feature = "local-offload")]
+        #[cfg(any(feature = "local-offload", feature = "host-tx"))]
         se_table(1, 6, &[0xa0000])?;
         write(NAT + 0x24, 0xff);
         wait(NAT + 0x24, 0xff)?;
@@ -670,6 +701,8 @@ impl Engine {
         until: u64,
         authorize: impl FnOnce() -> bool,
     ) -> Result<bool, &'static str> {
+        if self.host_tx_only && (inside_port != 6 || flow.udp || flow.inside != flow.outside
+            || flow.sport != flow.mapped) { return Ok(false); }
         if let Some(binding) = self.entries.iter_mut().flatten().find(|b| b.flow == flow) {
             if binding.inside_port == 6 && inside_port == 6 && authorize() {
                 binding.expires = until;
@@ -691,13 +724,13 @@ impl Engine {
         let Some(snat) = HashPosition::free(flow, false)? else {
             return Ok(false);
         };
-        let Some(dnat) = HashPosition::free(flow, true)? else {
+        let Some(dnat) = (if self.host_tx_only { Some(snat) } else { HashPosition::free(flow, true)? }) else {
             return Ok(false);
         };
         if inside_port != 6 && (inside_port > 5 || self.lan_mask & (1 << inside_port) == 0) {
             return Ok(false);
         }
-        if inside_port == 6 && (self.lan_mask != 1 << 5 || self.tags != [0; 6]) {
+        if inside_port == 6 && !self.host_tx_only && (self.lan_mask != 1 << 5 || self.tags != [0; 6]) {
             return Ok(false);
         }
         let pri = self.station(inside, inside_port)?;
@@ -737,7 +770,7 @@ impl Engine {
             self.station_rules[i] = Some((inside, inside_port, flow.inside));
         }
         #[cfg(feature = "local-offload")]
-        if inside_port == 6 && !self.local_isolated {
+        if inside_port == 6 && !self.host_tx_only && !self.local_isolated {
             crate::acl::Guard::isolate_local_sockets(true)?;
             self.local_isolated = true;
         }
@@ -766,9 +799,9 @@ impl Engine {
         }
         table(bank, index, &data)?;
         snat.set(index)?;
-        dnat.set(index)?;
+        if !self.host_tx_only { dnat.set(index)?; }
         if flow.lookup(false)? != Some(identity as u32)
-            || flow.lookup(true)? != Some(identity as u32)
+            || (!self.host_tx_only && flow.lookup(true)? != Some(identity as u32))
         {
             return Err("live flow lookup");
         }
@@ -786,7 +819,7 @@ impl Engine {
         });
         self.next_binding_expiry = self.next_binding_expiry.min(until);
         self.installed += 1;
-        Self::ports(self.lan_mask, true)?;
+        if !self.host_tx_only { Self::ports(self.lan_mask, true)?; }
         Ok(true)
     }
     #[cfg(feature = "local-offload")]
@@ -853,6 +886,7 @@ impl Engine {
         out: usize,
         until: u64,
     ) -> Result<(), &'static str> {
+        if self.host_tx_only { return Err("host TX only"); }
         if self.routes.iter().flatten().any(|&(addr, _)| addr == ip) {
             return Ok(());
         }
@@ -882,6 +916,7 @@ impl Engine {
         peer: [u8; 6],
         udp: bool,
     ) -> Result<(), &'static str> {
+        if self.host_tx_only { return Err("host TX only"); }
         if self.lengths.contains(&Some((length, udp))) {
             return Ok(());
         }
@@ -981,12 +1016,16 @@ impl Engine {
         self.next_sample = now.saturating_add(100);
         for (index, pair) in self.v6_pair.iter().enumerate() {
             if pair.is_some() {
+                let before = self.v6_meter[index].packets;
                 self.v6_meter[index].collect(METER_COUNT - 1 - index);
+                for (a,b) in self.v6_meter[index].packets.iter().zip(before) { self.v6_hits += a-b; }
             }
         }
         for (slot, binding) in self.entries.iter_mut().take(METER_COUNT).enumerate() {
             if let Some(binding) = binding.as_mut().filter(|b| b.metered) {
+                let before = binding.meter.packets;
                 binding.meter.collect(slot);
+                for (a,b) in binding.meter.packets.iter().zip(before) { self.v4_hits += a-b; }
             }
         }
     }
@@ -1030,7 +1069,13 @@ pub fn translated_return(meta: [u32; 3]) -> bool {
 }
 
 pub fn mib(index: u16) -> u32 {
-    read(0x380000 + 4 * usize::from(index))
+    let delta = read(0x380000 + 4 * usize::from(index));
+    if index == 362 {
+        use core::sync::atomic::{AtomicU32,Ordering};
+        static PPP: AtomicU32 = AtomicU32::new(0);
+        return PPP.fetch_add(delta,Ordering::Relaxed).wrapping_add(delta);
+    }
+    delta
 }
 
 pub fn counters() {

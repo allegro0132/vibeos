@@ -97,6 +97,51 @@ pub(super) fn probe() -> Result<(), &'static str> {
 }
 
 impl super::Engine {
+    /// Transmit a software-approved packet through an exact forward-only
+    /// binding. No physical ingress ACL or reverse hash is installed.
+    pub fn host_ipv6(&mut self, f:&[u8], peer:[u8;6], now:u64) -> Result<bool,&'static str> {
+        if !self.host_tx_only || f.len()<74 || f[12..14]!=[0x86,0xdd] || f[14]>>4!=6
+            || f[20]!=6 || f[21]<=1 || f[21]==255 || f[67]&!8!=16
+            || f[66]>>4<5 || 54+usize::from(f[66]>>4)*4>f.len()
+            || 54+usize::from(u16::from_be_bytes([f[18],f[19]]))!=f.len()
+            || f.len()>usize::from(self.mtu)+14 {return Ok(false);}
+        let flow=Flow { inside:f[22..38].try_into().unwrap(), remote:f[38..54].try_into().unwrap(),
+            sport:u16::from_be_bytes([f[54],f[55]]), dport:u16::from_be_bytes([f[56],f[57]]), udp:false };
+        for i in 0..super::IPV6_SLOTS {
+            if self.v6_pair[i]==Some(flow) {
+                self.host_v6_until[i]=now+5000;
+                return Ok(true);
+            }
+            if self.host_v6_until[i]<=now && self.v6_pair[i].is_some() {
+                self.collect_meters(now);
+                self.remove_ipv6(i)?;
+            }
+        }
+        let Some(i)=self.free_ipv6_slot() else{return Ok(false);};
+        if table(2,flow.hash(false),&[])?!=0 {return Ok(false);}
+        let lan=self.station([2,0x52,0x56,0x32,0x7f,6],6)?;
+        let wan=self.station(peer,4)?;
+        let row=super::IPV6_ROW-i as u16;
+        let meter=super::METER_COUNT-1-i;
+        let router=8+i as u16;
+        table(9,router,&words(flow.inside))?;
+        for (j,w) in words(flow.inside).into_iter().enumerate() {write(0x30+i*16+4*j,w);}
+        let shift=16*(i%2);
+        super::update(0xb0+4*(i/2),0x1ff<<shift,1<<(8+shift));
+        let mut data=flow.entry(router,6,lan,wan);
+        data[9] |= 7<<22;
+        data[10] |= 1<<28 | ((meter as u32 & 7)<<29);
+        data[11] |= meter as u32 >> 3;
+        super::Meter::default().collect(meter);
+        self.v6_pair[i]=Some(flow);
+        self.v6_meter[i]=super::Meter::default();
+        table(6,row,&data)?;
+        table(2,flow.hash(false),&[u32::from(row)])?;
+        if flow.lookup(false)?!=Some(2*u32::from(row)){return Err("IPv6 host lookup");}
+        self.host_v6_until[i]=now+5000;
+        self.installed+=1;
+        Ok(true)
+    }
     pub fn free_ipv6_slot(&self) -> Option<usize> {
         if !self.v6_ready {
             return None;
@@ -120,6 +165,7 @@ impl super::Engine {
         neighbors: [[u8; 6]; 2],
         port: u8,
     ) -> Result<bool, &'static str> {
+        if self.host_tx_only { return Err("host TX only"); }
         if self.free_ipv6_slot() != Some(index) {
             return Ok(false);
         }
@@ -208,6 +254,7 @@ impl super::Engine {
         Ok(true)
     }
     pub fn withdraw_ipv6(&mut self, index: usize) -> Result<(), &'static str> {
+        if self.host_tx_only { return Err("host TX only"); }
         Self::ports(self.lan_mask, false)?;
         self.remove_ipv6(index)?;
         if self.entries.iter().any(Option::is_some) || self.v6_pair.iter().any(Option::is_some) {
@@ -222,12 +269,12 @@ impl super::Engine {
         let first = self.ipv6_rules[index]
             .take()
             .map_or(6 + 2 * index, |i| 1 + 2 * i);
-        for row in [first, first + 1] {
+        for row in [first, first + 1].into_iter().filter(|_| !self.host_tx_only) {
             crate::acl::mode(35, row, 0)?;
         }
         table(6, super::IPV6_ROW - index as u16, &[0; 14])?;
         table(2, flow.hash(false), &[0])?;
-        table(0, flow.hash(true), &[0])?;
+        if !self.host_tx_only { table(0, flow.hash(true), &[0])?; }
         super::update(0xb0 + 4 * (index / 2), 0x1ff << (16 * (index % 2)), 0);
         Ok(())
     }
